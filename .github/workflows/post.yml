@@ -1,0 +1,155 @@
+name: Bluesky - Restore sessions and post from Mega
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Max accounts to restore this run (0 = all rows marked logged in)"
+        default: "0"
+      api_level:
+        description: "Android API level (Bluesky needs 32 or newer)"
+        type: choice
+        default: "33"
+        options: ["32", "33", "34", "35"]
+      post_videos:
+        description: "Post from the PostPlan tab (images + videos from Mega) after restoring"
+        type: boolean
+        default: true
+      max_videos:
+        description: "Max posts per account this run (0 = posts_per_account from the Settings tab)"
+        default: "0"
+      retry_failed:
+        description: "Also retry PostPlan rows whose status is failed"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  RCLONE_REMOTE: mega   # name of the [remote] inside the RCLONE_CONF secret
+  MEGA_APK_ZIP: blueskyapk/bluesky-backup.zip
+  MEGA_BACKUP_DIR: blueskybackup
+  MEGA_POST_DIR: postmedia
+  MEGA_DONE_DIR: postmedia_posted
+  GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
+  SHEET_ID: ${{ secrets.SHEET_ID }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      rows: ${{ steps.p.outputs.rows }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: List sheet rows marked logged in
+        id: p
+        env:
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          pip install -q gspread google-auth
+          python3 ops.py pending --mode loggedin --limit "${LIMIT:-0}"
+
+  restore:
+    needs: prepare
+    if: needs.prepare.outputs.rows != '[]'
+    name: Restore + post sheet row ${{ matrix.row }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        row: ${{ fromJSON(needs.prepare.outputs.rows) }}
+    env:
+      ROW: ${{ matrix.row }}
+      RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+      RUN_TOKEN: ${{ github.run_id }}-${{ matrix.row }}
+      POST_VIDEOS: ${{ inputs.post_videos }}
+      MAX_VIDEOS: ${{ inputs.max_videos }}
+      RETRY_FAILED: ${{ inputs.retry_failed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Load account row
+        id: row
+        run: |
+          pip install -q gspread google-auth
+          python3 ops.py row "$ROW" --restore
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install rclone + download this account's session and the Bluesky APK
+        id: fetch
+        run: |
+          curl -fsSL https://rclone.org/install.sh | sudo bash > /dev/null
+          python3 ops.py fetch --session
+
+      - name: Check PostPlan + Settings
+        if: steps.fetch.outputs.exists == 'true' && inputs.post_videos
+        continue-on-error: true
+        run: python3 ops.py plan
+
+      - name: Emulator - install, spoof, restore session, post, save session back
+        id: emu
+        if: steps.fetch.outputs.exists == 'true'
+        continue-on-error: true
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ inputs.api_level }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 2048M
+          disk-size: 8G
+          emulator-boot-timeout: 600
+          pre-emulator-launch-script: python3 ops.py patch-avd
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot-save -writable-system
+          disable-animations: true
+          script: python3 phone.py restore
+
+      - name: Write result for this row
+        if: always() && steps.row.outcome == 'success'
+        env:
+          BACKUP_EXISTS: ${{ steps.fetch.outputs.exists }}
+        run: python3 ops.py finish restore
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: restore-shots-${{ matrix.row }}
+          path: screenshots/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload row result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-restore-${{ matrix.row }}
+          path: results/
+          if-no-files-found: ignore
+          retention-days: 1
+
+  update-sheet:
+    needs: [prepare, restore]
+    if: always() && needs.prepare.outputs.rows != '[]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+      - name: Write results to the Credentials tab (status + device)
+        run: |
+          pip install -q gspread google-auth
+          python3 ops.py apply results
