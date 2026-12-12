@@ -1,0 +1,159 @@
+name: Bluesky - Login accounts from Google Sheet + backup session to Mega
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Device to spoof (random = a random one per account; a device already in the sheet row wins)"
+        type: choice
+        default: "random"
+        options:
+          - "random"
+          - "Infinix Smart 8 Plus"
+          - "Infinix Hot 40 Pro"
+          - "Infinix Note 30"
+          - "Samsung Galaxy S24 Ultra"
+          - "Samsung Galaxy S23"
+          - "Samsung Galaxy A54 5G"
+          - "Samsung Galaxy A15"
+          - "Samsung Galaxy M34 5G"
+          - "vivo V29"
+          - "vivo V27"
+          - "vivo Y36"
+          - "vivo Y27"
+          - "vivo X90 Pro"
+      api_level:
+        description: "Android API level (Bluesky needs 32 or newer)"
+        type: choice
+        default: "33"
+        options: ["32", "33", "34", "35"]
+      limit:
+        description: "Max accounts to process this run (0 = all pending)"
+        default: "0"
+      retry_blocked:
+        description: "Also retry rows marked wrong password / suspended / 2FA"
+        type: boolean
+        default: false
+      build_number:
+        description: "Optional: override the Build number (empty = use the preset)"
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  RCLONE_REMOTE: mega   # name of the [remote] inside the RCLONE_CONF secret
+  # Mega paths (if the APK zip is not at this exact path, ops.py searches the whole drive for the file name)
+  MEGA_APK_ZIP: blueskyapk/bluesky-backup.zip
+  MEGA_BACKUP_DIR: blueskybackup
+  GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
+  SHEET_ID: ${{ secrets.SHEET_ID }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      rows: ${{ steps.p.outputs.rows }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: List sheet rows that still need a login
+        id: p
+        env:
+          LIMIT: ${{ inputs.limit }}
+          EXTRA: ${{ inputs.retry_blocked && '--include-blocked' || '' }}
+        run: |
+          pip install -q gspread google-auth
+          python3 ops.py pending --mode pending --limit "${LIMIT:-0}" $EXTRA
+
+  login:
+    needs: prepare
+    if: needs.prepare.outputs.rows != '[]'
+    name: Login sheet row ${{ matrix.row }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        row: ${{ fromJSON(needs.prepare.outputs.rows) }}
+    env:
+      ROW: ${{ matrix.row }}
+      INPUT_DEVICE: ${{ inputs.device }}
+      BUILD_OVERRIDE: ${{ inputs.build_number }}
+      RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Load account row + pick device
+        id: row
+        run: |
+          pip install -q gspread google-auth
+          python3 ops.py row "$ROW" --device "$INPUT_DEVICE"
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install rclone + download the Bluesky APK from Mega
+        run: |
+          curl -fsSL https://rclone.org/install.sh | sudo bash > /dev/null
+          python3 ops.py fetch
+
+      - name: Emulator - install Bluesky, spoof device, log in, save session
+        id: emu
+        continue-on-error: true
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ inputs.api_level }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 2048M
+          disk-size: 8G
+          emulator-boot-timeout: 600
+          pre-emulator-launch-script: python3 ops.py patch-avd
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot-save -writable-system
+          disable-animations: true
+          script: python3 phone.py login
+
+      - name: Profile + upload session to Mega + write result
+        if: always() && steps.row.outcome == 'success'
+        run: python3 ops.py finish login
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shots-${{ matrix.row }}
+          path: screenshots/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload row result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.row }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 1
+
+  update-sheet:
+    needs: [prepare, login]
+    if: always() && needs.prepare.outputs.rows != '[]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+      - name: Write results to the Credentials tab (status + device)
+        run: |
+          pip install -q gspread google-auth
+          python3 ops.py apply results
