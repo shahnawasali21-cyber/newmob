@@ -158,17 +158,53 @@ def remote():
     return want if want in names or len(names) != 1 else names[0]
 
 
-def rclone(*args, timeout=900):
-    """Runs rclone with live progress: stderr (-v) streams straight into the Actions log, stdout is captured.
-    Few retries so a slow/broken Mega login fails fast instead of hanging."""
+TRANSIENT = re.compile(r"previous auth keys failed|unexpected end of JSON|too many requests|EAGAIN|temporarily|"
+                       r"connection reset|timeout awaiting|i/o timeout|try again", re.I)
+
+
+def _drop_cached_auth():
+    """rclone caches the Mega session (session_id / master_key) in the config; if Mega rejects it, remove it so
+    the next call logs in again with the user + password."""
+    conf = read_text(RCLONE_CONF)
+    keep = [l for l in conf.splitlines() if not re.match(r"\s*(session_id|master_key)\s*=", l)]
+    if len(keep) != len(conf.splitlines()):
+        write_text(RCLONE_CONF, "\n".join(keep) + "\n")
+        log("removed the cached Mega session keys from the rclone config")
+
+
+def rclone(*args, timeout=900, attempts=4):
+    """Runs rclone, streaming its log (-v) live; stdout is captured. Transient Mega errors (stale login keys,
+    rate limits, resets) are retried with a pause; 'not found' style errors are not."""
+    import threading
     log("rclone", args[0], *[a for a in args[1:3] if not a.startswith("-")])
-    try:
-        r = subprocess.run(["rclone", *args, "-v", "--retries", "1", "--low-level-retries", "3"],
-                           stdout=subprocess.PIPE, stderr=None, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        log(f"rclone {args[0]} timed out after {timeout}s")
-        return subprocess.CompletedProcess(args, 124, "", f"timed out after {timeout}s")
-    return subprocess.CompletedProcess(args, r.returncode, r.stdout, "")
+    for attempt in range(1, attempts + 1):
+        p = subprocess.Popen(["rclone", *args, "-v", "--retries", "1", "--low-level-retries", "3"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, err = [], []
+
+        def pump(stream, sink, echo):
+            for line in stream:
+                sink.append(line)
+                if echo:
+                    sys.stderr.write(line); sys.stderr.flush()
+        ts = [threading.Thread(target=pump, args=(p.stdout, out, False), daemon=True),
+              threading.Thread(target=pump, args=(p.stderr, err, True), daemon=True)]
+        for t in ts:
+            t.start()
+        try:
+            p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            log(f"rclone {args[0]} timed out after {timeout}s")
+        for t in ts:
+            t.join(5)
+        rc, text = (p.returncode if p.returncode is not None else 124), "".join(err)
+        if rc == 0 or attempt == attempts or not TRANSIENT.search(text):
+            return subprocess.CompletedProcess(args, rc, "".join(out), text[-2000:])
+        log(f"transient Mega error (attempt {attempt}/{attempts}) - retrying")
+        if re.search(r"previous auth keys|unexpected end of JSON", text, re.I):
+            _drop_cached_auth()
+        time.sleep(8 * attempt + random.random() * 4)
 
 
 def rp(path=""):
@@ -213,7 +249,8 @@ def mega_find(path, root=""):
     names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
     raise RuntimeError(f"'{base}' is not on rclone remote '{remote()}'. Top level of that remote has: "
                        f"{', '.join(top.stdout.split()[:25]) or '(nothing)'}. Remotes in the RCLONE_CONF secret: {names}. "
-                       f"If the file lives on another remote set RCLONE_REMOTE in the workflow env; otherwise fix MEGA_APK_ZIP.")
+                       f"If the file lives on another remote set RCLONE_REMOTE in the workflow env; otherwise check the path/name "
+                       f"(MEGA_APK_ZIP, MEGA_POST_DIR or the file_name in the sheet).")
 
 
 def mega_get(remote_path, local):
@@ -429,14 +466,19 @@ def post_download(item):
     for old in glob.glob("media/*"):
         os.remove(old)
     name = item["file_name"].strip().strip("/")
-    local = os.path.join("media", "src_" + posixpath.basename(name))
-    return mega_get(f"{POST_DIR}/{name}", local)
+    try:
+        src = mega_find(f"{POST_DIR}/{name}", root=POST_DIR)
+    except RuntimeError:                                  # not in postmedia/ at all: look anywhere on the drive
+        src = mega_find(posixpath.basename(name))
+    item["mega_path"] = src
+    return mega_get(src, os.path.join("media", "src_" + posixpath.basename(name)))
 
 
 def post_move_done(item):
     name = item["file_name"].strip().strip("/")
-    r = rclone("moveto", rp(f"{POST_DIR}/{name}"), rp(f"{DONE_DIR}/{name}"), "--retries", "5", timeout=300)
-    log(f"moved on Mega: {POST_DIR}/{name} -> {DONE_DIR}/{name}" if r.returncode == 0
+    src = item.get("mega_path") or f"{POST_DIR}/{name}"
+    r = rclone("moveto", rp(src), rp(f"{DONE_DIR}/{name}"), timeout=300)
+    log(f"moved on Mega: {src} -> {DONE_DIR}/{name}" if r.returncode == 0
         else "WARNING: could not move the file on Mega (status is already 'posted'): " + tail(r, 200))
 
 
