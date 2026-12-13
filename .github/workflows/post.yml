@@ -27,6 +27,8 @@ permissions:
   contents: read
 
 env:
+  GEO_LAT: "43.6532"    # fake GPS used to pass Bluesky's Age Assurance wall (Toronto)
+  GEO_LON: "-79.3832"
   RCLONE_REMOTE: mega   # name of the [remote] inside the RCLONE_CONF secret
   MEGA_APK_ZIP: blueskyapk/bluesky-backup.zip
   MEGA_BACKUP_DIR: blueskybackup
