@@ -91,6 +91,13 @@ jobs:
           curl -fsSL https://rclone.org/install.sh | sudo bash > /dev/null
           python3 ops.py fetch --session
 
+      - name: Install ffmpeg (needed to convert videos / compress images before posting)
+        if: steps.fetch.outputs.exists == 'true' && inputs.post_videos
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          ffmpeg -version | head -1
+
       - name: Check PostPlan + Settings
         if: steps.fetch.outputs.exists == 'true' && inputs.post_videos
         continue-on-error: true
