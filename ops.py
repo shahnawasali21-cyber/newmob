@@ -159,7 +159,16 @@ def remote():
 
 
 def rclone(*args, timeout=900):
-    return subprocess.run(["rclone", *args], capture_output=True, text=True, timeout=timeout)
+    """Runs rclone with live progress: stderr (-v) streams straight into the Actions log, stdout is captured.
+    Few retries so a slow/broken Mega login fails fast instead of hanging."""
+    log("rclone", args[0], *[a for a in args[1:3] if not a.startswith("-")])
+    try:
+        r = subprocess.run(["rclone", *args, "-v", "--retries", "1", "--low-level-retries", "3"],
+                           stdout=subprocess.PIPE, stderr=None, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        log(f"rclone {args[0]} timed out after {timeout}s")
+        return subprocess.CompletedProcess(args, 124, "", f"timed out after {timeout}s")
+    return subprocess.CompletedProcess(args, r.returncode, r.stdout, "")
 
 
 def rp(path=""):
@@ -186,12 +195,12 @@ def mega_find(path, root=""):
     (or `root`) for a file with the same name, shallowest match first."""
     path = path.strip("/")
     d, base = posixpath.split(path)
-    r = rclone("lsf", rp(d), "--files-only", timeout=300)
+    r = rclone("lsf", rp(d), "--files-only", timeout=120)
     if r.returncode == 0 and base in r.stdout.splitlines():
         return path
     where = root.strip("/") or "the whole Mega drive"
     log(f"'{path}' is not at that exact path - searching {where} for '{base}'")
-    r = rclone("lsf", rp(root), "-R", "--files-only", "--fast-list", timeout=900)
+    r = rclone("lsf", rp(root), "-R", "--files-only", "--max-depth", "4", timeout=300)
     if r.returncode != 0:
         raise RuntimeError("Mega listing failed: " + tail(r))
     hits = sorted((p for p in r.stdout.splitlines() if posixpath.basename(p).lower() == base.lower()),
@@ -209,7 +218,7 @@ def mega_find(path, root=""):
 
 def mega_get(remote_path, local):
     os.makedirs(os.path.dirname(local) or ".", exist_ok=True)
-    r = rclone("copyto", rp(remote_path), local, "--retries", "3", "--stats", "10s", "--stats-one-line", "-v")
+    r = rclone("copyto", rp(remote_path), local, "--stats", "10s", "--stats-one-line", timeout=900)
     if r.returncode != 0 or not os.path.exists(local):
         raise RuntimeError(f"download of '{remote_path}' failed: " + tail(r))
     log(f"downloaded {remote_path} ({os.path.getsize(local) / 1e6:.1f} MB)")
@@ -217,7 +226,7 @@ def mega_get(remote_path, local):
 
 
 def mega_put(local, remote_path, retries=3):
-    r = rclone("copyto", local, rp(remote_path), "--retries", str(retries), "--low-level-retries", "10", "-v", timeout=600)
+    r = rclone("copyto", local, rp(remote_path), timeout=600)
     return r.returncode == 0, (r.stderr or "") + (r.stdout or "")
 
 

@@ -158,6 +158,21 @@ def type_text(text, chunk=20):
             adb("shell", "input", "text", part)
 
 
+def tap_xy(x, y):
+    adb("shell", "input", "tap", str(int(x)), str(int(y)))
+
+
+def set_geo():
+    """Fake GPS fix (GEO_LAT / GEO_LON, default Toronto). Bluesky's Age Assurance wall guesses the region from the
+    runner's IP (often Texas); its 'update location via GPS' link then uses this fix instead."""
+    lat, lon = os.environ.get("GEO_LAT", "43.6532"), os.environ.get("GEO_LON", "-79.3832")
+    for p in ("ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION"):
+        adb("shell", "pm", "grant", PKG, f"android.permission.{p}")
+    adb("shell", "settings", "put", "secure", "location_mode", "3")
+    rc, out, err = adb_rc("emu", "geo", "fix", lon, lat)
+    log(f"GPS fix set to lat {lat}, lon {lon}" if rc == 0 else f"WARNING: could not set GPS fix: {(err or out)[-120:]}")
+
+
 def launch():
     adb("shell", "monkey", "-p", PKG, "-c", "android.intent.category.LAUNCHER", "1")
 
@@ -385,7 +400,7 @@ def login(shot_name="logged_in"):
 
     S, attempt, t_start = new_flow(), 1, time.time()
     last_progress, prev_sig, blank_since = time.time(), None, None
-    empty = stable = relaunches = dismissed = welcome_taps = picks = 0
+    empty = stable = relaunches = dismissed = welcome_taps = picks = aa_tries = 0
     uname = re.escape(USER.lstrip("@"))
 
     def restart(reason):
@@ -466,6 +481,24 @@ def login(shot_name="logged_in"):
             log("network error on screen, submitting again")
             time.sleep(6)
             adb("shell", "input", "keyevent", "66")
+            continue
+
+        if find(nodes, r"Age Assurance|verify your age", FT):
+            aa_tries += 1
+            last_progress = time.time()                 # the wall is a static screen, not a stall
+            shot(f"age_assurance_{aa_tries}")
+            if aa_tries > 6:
+                return finish_login(False, "age assurance", "Bluesky age-verification wall could not be passed", shot_name)
+            gps = best(find(nodes, r"update your approximate location", FT))
+            share = best(find(nodes, r"Share age range", FT))
+            if aa_tries <= 3 and gps is not None:
+                x1, y1, x2, y2 = map(int, re.findall(r"\d+", gps.get("bounds") or "0 0 0 0"))
+                log("Age Assurance wall: tapping the 'update location via GPS' link")
+                tap_xy(x1 + (x2 - x1) * 0.2, y2 - max(20, (y2 - y1) // 8))   # the link is the last line of the paragraph
+            elif share is not None:
+                log("Age Assurance wall: tapping 'Share age range'")
+                tap(share)
+            time.sleep(8)
             continue
 
         fields = [n for n in nodes if is_edit(n)]
@@ -774,6 +807,7 @@ def post_all():
 def cmd_login():
     install_app()
     spoof_device()
+    set_geo()
     if not login("logged_in"):
         return 1
     adb("shell", "am", "force-stop", PKG)
@@ -789,6 +823,7 @@ def cmd_restore():
         raise RuntimeError(f"{ops.SESSION} is empty")
     install_app()
     spoof_device()
+    set_geo()
     session_restore()
     ok = login("restored_logged_in")
     log("session check:", ops.read_text(f"{OUT}/login_reason.txt"))
