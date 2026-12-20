@@ -229,6 +229,8 @@ def setup_rclone():
     names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
     if not names:
         die("RCLONE_CONF secret is empty or has no [remote] section")
+    if remote() not in names:
+        die(f"RCLONE_REMOTE '{remote()}' is not configured. Available remotes: {names}")
     log(f"rclone remotes in config: {names} -> using '{remote()}'")
 
 
