@@ -1,38 +1,21 @@
-# Google Sheets media workflow
+# Google Sheets posting workflow
 
-This project uses Google Sheets as its control panel (not a web dashboard).
+## Credentials
+Required: `username`, `password`, `status`, `device`.
+Optional account fields include `display_name`, `bio`, `avatar`, `bio_link`, and `link` (or `website`, `profile_link`, `url`). Enter a link as `example.com`; the runner adds `https://` before inserting it into selected post captions. Keep passwords and Mega login details in protected secrets, not source files.
 
-## Tabs
+## PostPlan
+Keep this simple:
+- `file_name` — media filename or relative path; group album media in a folder and use `AlbumName/file.jpg` so the album is inferred from its parent folder
+- `caption`
+- `hashtags`
+- `mega_account` — rclone remote holding this media (e.g. mega2, mega3, mega10)
+- `status` — blank/PENDING, `posted|username`, or `failed`
 
-### Credentials
-Existing required columns: `username`, `password`, `status`, `device`.
-Profile fields are read when present: `display_name`, `bio`, `avatar` / `avatar_url` / `avatar_file`, `bio_link`, and `pronouns`.
-Keep passwords out of source code and use GitHub Secrets for service credentials.
+No `album`, `assigned_album`, or per-row link column is needed. The runner infers album grouping from the file path and stores album ownership in Status. One account claims an album and continues its available media; another account skips albums claimed or posted by the first. Successful files are marked posted with the account owner so they won't be reposted.
 
-### PostPlan
-Required columns: `file_name`, `status`.
-Optional columns read by the workflow: `caption`, `hashtags`, `album`, `mega_account`.
-`mega_account` names the rclone remote in the `RCLONE_CONF` secret that stores that media file. Configure multiple rclone remotes in that secret and use the matching remote name per media row.
+## Settings
+The runner reads `images_percent`, `videos_percent`, `posts_per_account`, `link_percentage`, and profile setup controls. The account link comes only from Credentials and is added to the caption according to link percentage. The Android composer currently posts one media item per post; `images_per_post` does not enable a carousel yet.
 
-### Settings
-The workflow creates/reads these keys in the Settings tab:
-- `images_percent`, `videos_percent`, `posts_per_account`
-- `profile_setup_enabled` (TRUE/FALSE; FALSE skips profile edits)
-- `images_per_post` (1-4 setting; current emulator posting implementation is single-media per post)
-- `link_enabled_image`, `link_enabled_video`, `link_percentage` (configuration fields for link policy; link insertion is not currently implemented)
-
-### Images
-The post workflow creates an Images catalog with columns:
-`file_name`, `caption`, `album`, `hashtags`, `mega_account`, `status`, `source_postplan_row`.
-It seeds image entries from PostPlan without overwriting existing catalog entries. Use native Google Sheets filters and row selection for catalog browsing and bulk sheet edits.
-
-## Important limits
-This code does not implement multi-image carousel publishing, bulk import of remote Mega folder listings, or album-exclusive automated assignment across many profiles. The current Android composer posts one media item per post. Avoid running repetitive bulk posting across accounts; follow Bluesky's current automation, rate-limit, and anti-spam rules.
-
-## GitHub Actions secrets
-- `GSHEET_SA_JSON`: Google service-account JSON with access to the Sheet
-- `SHEET_ID`: spreadsheet ID
-- `RCLONE_CONF`: rclone configuration with one or more named remotes, including `[mega]` (APK/media) and `[mega1]` (session backups only)
-- `MEGA_BACKUP_REMOTE` defaults to `mega1`; both login and restore workflows use it for session archives. `RCLONE_REMOTE` remains the media/APK remote.
-
-Rotate any Mega credentials that were pasted into chat or otherwise exposed, and update the secure rclone config secret.
+## Mega remotes
+Configure named rclone remotes in the GitHub `RCLONE_CONF` secret. Mega1 is reserved for APK/session archive backup and restore; media rows point to media remotes (Mega2, Mega3, etc.) using `mega_account`. Keep account passwords out of the sheet if possible; use secure references and rotate any credentials exposed in chat or logs.
