@@ -22,7 +22,7 @@ APK_ZIP = os.environ.get("MEGA_APK_ZIP", "blueskyapk/bluesky-backup.zip")
 BACKUP_DIR = os.environ.get("MEGA_BACKUP_DIR", "blueskybackup")
 POST_DIR = os.environ.get("MEGA_POST_DIR", "postmedia")
 DONE_DIR = os.environ.get("MEGA_DONE_DIR", "postmedia_posted")
-BACKUP_REMOTE = os.environ.get("MEGA_BACKUP_REMOTE", "mega1")
+BACKUP_REMOTE = os.environ.get("MEGA_BACKUP_REMOTE", "").strip() or "mega1"
 SESSION = "session/bluesky-session.tar.zst"
 SHOTS = "screenshots"
 RCLONE_CONF = os.path.expanduser("~/.config/rclone/rclone.conf")
@@ -158,8 +158,13 @@ def my_row(rows):
 
 # ============================================================ Mega (rclone)
 def remote():
-    """rclone remote name; if RCLONE_REMOTE is not in the config but the config has exactly one remote, use that one."""
-    want = os.environ.get("RCLONE_REMOTE", "mega1")
+    """Use explicit remote override, else Settings default media remote."""
+    want = os.environ.get("RCLONE_REMOTE", "").strip()
+    if not want:
+        try:
+            want = load_settings()["default_media_remote"]
+        except Exception:
+            want = "mega2"
     names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
     return want if want in names or len(names) != 1 else names[0]
 
@@ -337,7 +342,8 @@ def cmd_fetch(a):
     setup_rclone()
     if a.session:
         # Session archives live only on the dedicated backup remote.
-        media_remote = os.environ.get("RCLONE_REMOTE", "mega1")
+        media_remote = os.environ.get("RCLONE_REMOTE", "")
+        BACKUP_REMOTE = load_settings()["apk_and_session_backup_remote"]
         os.environ["RCLONE_REMOTE"] = BACKUP_REMOTE
         setup_rclone()
         name = backup_name()
@@ -369,14 +375,19 @@ POSTPLAN_TAB, SETTINGS_TAB = "PostPlan", "Settings"
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp")
 VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm")
 DEFAULT_SETTINGS = [
-    ["images_percent", "30", "Image post share; image + video percentages are normalized"],
-    ["videos_percent", "70", "Video post share; image + video percentages are normalized"],
-    ["posts_per_account", "5", "Posts per account per run (workflow max_videos overrides when not 0)"],
-    ["profile_setup_enabled", "TRUE", "TRUE updates profile fields from Credentials; FALSE skips profile changes"],
-    ["images_per_post", "1", "Requested image count per post (1-4; current Android posting path supports 1)"],
-    ["link_enabled_image", "TRUE", "Allow account link in image captions when link percentage selects it"],
-    ["link_enabled_video", "TRUE", "Allow account link in video captions when link percentage selects it"],
-    ["link_percentage", "25", "Percent of eligible posts to include the account-specific link (0-100)"],
+    ["apk_and_session_backup_remote", "mega1", "Dedicated APK/session backup remote"],
+    ["default_media_remote", "mega2", "Default image/video remote; PostPlan mega_account may override"],
+    ["available_mega_remotes", "mega1,mega2,mega3,mega4,mega5,mega6,mega7,mega8,mega9,mega10", "Remotes configured in rclone"],
+    ["images_percent", "30", "Image share; image/video percentages normalized"],
+    ["videos_percent", "70", "Video share; image/video percentages normalized"],
+    ["posts_per_account", "5", "Posts per account per run"],
+    ["profile_setup", "FALSE", "Apply profile fields from Credentials"],
+    ["manual_review_before_post", "TRUE", "Only READY PostPlan rows are eligible"],
+    ["images_per_post", "1", "Images per post; current Android path supports 1"],
+    ["link_enabled_image", "TRUE", "Allow account link in image captions"],
+    ["link_enabled_video", "TRUE", "Allow account link in video captions"],
+    ["link_percentage", "20", "Percent of eligible posts with account link"],
+    ["duplicate_check", "media_file + account_username + status", "Avoid repeat media/account claims"],
 ]
 
 
@@ -393,23 +404,53 @@ def _int(v, default):
 
 
 def load_settings():
+    """Read key/value rows from Settings, accepting legacy aliases."""
     import gspread
     b = book()
     try:
         ws = retry(b.worksheet, SETTINGS_TAB)
     except gspread.WorksheetNotFound:
-        ws = retry(b.add_worksheet, SETTINGS_TAB, 20, 3)
+        ws = retry(b.add_worksheet, SETTINGS_TAB, 30, 3)
         retry(ws.update, range_name="A1", values=[["Setting", "Value", "Notes"]] + DEFAULT_SETTINGS)
-        log("created the Settings tab with default values")
-    raw = {canon(r[0]): (r[1] if len(r) > 1 else "") for r in retry(ws.get_all_values)[1:] if r and r[0].strip()}
-    return {"images_percent": _int(raw.get("images_percent"), 30),
-            "videos_percent": _int(raw.get("videos_percent"), 70),
-            "posts_per_account": _int(raw.get("posts_per_account"), 5),
-            "profile_setup_enabled": str(raw.get("profile_setup_enabled", "TRUE")).strip().lower() in ("true", "1", "yes", "on"),
-            "images_per_post": min(4, max(1, _int(raw.get("images_per_post"), 1))),
-            "link_enabled_image": str(raw.get("link_enabled_image", "TRUE")).strip().lower() in ("true", "1", "yes", "on"),
-            "link_enabled_video": str(raw.get("link_enabled_video", "TRUE")).strip().lower() in ("true", "1", "yes", "on"),
-            "link_percentage": min(100, _int(raw.get("link_percentage"), 25))}
+        log("created Settings tab with defaults")
+    vals = retry(ws.get_all_values)
+    raw = {}
+    for row in vals:
+        if not row or not str(row[0]).strip():
+            continue
+        key = canon(row[0])
+        if key in ("setting", "settings", "key", "name"):
+            continue
+        raw[key] = str(row[1]).strip() if len(row) > 1 else ""
+    def val(*keys, default=""):
+        return next((raw[canon(k)] for k in keys if raw.get(canon(k), "") != ""), default)
+    def flag(v, default=False):
+        return default if v == "" else str(v).strip().lower() in ("true", "1", "yes", "on", "enabled")
+    backup = val("apk_and_session_backup_remote", "backup_remote", default="mega1").strip() or "mega1"
+    media = val("default_media_remote", "media_remote", default="mega2").strip() or "mega2"
+    available = [x.strip() for x in re.split(r"[,;\\s]+", val("available_mega_remotes", default="mega1,mega2,mega3,mega4,mega5")) if x.strip()]
+    settings = {
+        "apk_and_session_backup_remote": backup,
+        "default_media_remote": media,
+        "available_mega_remotes": available,
+        "images_percent": _int(val("images_percent", "image_post_percentage", default="30"), 30),
+        "videos_percent": _int(val("videos_percent", "video_post_percentage", default="70"), 70),
+        "posts_per_account": _int(val("posts_per_account", default="5"), 5),
+        "profile_setup_enabled": flag(val("profile_setup_enabled", "profile_setup", default="FALSE")),
+        "manual_review_before_post": flag(val("manual_review_before_post", default="TRUE"), True),
+        "images_per_post": min(4, max(1, _int(val("images_per_post", default="1"), 1))),
+        "link_enabled_image": flag(val("link_enabled_image", default="TRUE"), True),
+        "link_enabled_video": flag(val("link_enabled_video", default="TRUE"), True),
+        "link_percentage": min(100, _int(val("link_percentage", default="20"), 20)),
+        "duplicate_check": val("duplicate_check", default="media_file + account_username + status").lower(),
+    }
+    configured = re.findall(r"^\\[(.+?)\\]", read_text(os.environ.get("RCLONE_CONF") or RCLONE_CONF), re.M)
+    if configured:
+        for remote_name in (backup, media):
+            if remote_name not in configured:
+                die(f"Settings remote '{remote_name}' absent from RCLONE_CONF. Configured: {configured}")
+    return settings
+
 
 
 def plan_types(n, img_pct, vid_pct):
@@ -472,7 +513,10 @@ def _cell(vals, i, c):
 
 def is_open(status):
     s = canon(status)
-    return s in ("", "pending", "new", "todo") or (os.environ.get("RETRY_FAILED") == "true" and s == "failed")
+    settings = load_settings()
+    if settings["manual_review_before_post"]:
+        return s == "ready"
+    return s in ("", "pending", "new", "todo", "ready") or (os.environ.get("RETRY_FAILED") == "true" and s == "failed")
 
 
 def claim(kind):
@@ -542,8 +586,10 @@ def post_download(item):
     for old in glob.glob("media/*"):
         os.remove(old)
     item_remote = (item.get("mega_account") or "").strip()
-    if item_remote:
-        os.environ["RCLONE_REMOTE"] = item_remote
+    settings = load_settings()
+    os.environ["RCLONE_REMOTE"] = item_remote or settings["default_media_remote"]
+    if item_remote and item_remote not in settings["available_mega_remotes"]:
+        die(f"PostPlan mega_account '{item_remote}' is not in Settings available_mega_remotes")
     setup_rclone()
     name = item["file_name"].strip().strip("/")
     try:
@@ -731,7 +777,8 @@ def upload_backup():
     """Upload session archive to the dedicated Mega1 remote and verify the size."""
     if not (os.path.exists(SESSION) and os.path.getsize(SESSION)):
         return "failed - backup pack"
-    media_remote = os.environ.get("RCLONE_REMOTE", "mega1")
+    media_remote = os.environ.get("RCLONE_REMOTE", "")
+    BACKUP_REMOTE = load_settings()["apk_and_session_backup_remote"]
     os.environ["RCLONE_REMOTE"] = BACKUP_REMOTE
     setup_rclone()
     name, local = backup_name(), os.path.getsize(SESSION)
