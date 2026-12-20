@@ -22,6 +22,7 @@ APK_ZIP = os.environ.get("MEGA_APK_ZIP", "blueskyapk/bluesky-backup.zip")
 BACKUP_DIR = os.environ.get("MEGA_BACKUP_DIR", "blueskybackup")
 POST_DIR = os.environ.get("MEGA_POST_DIR", "postmedia")
 DONE_DIR = os.environ.get("MEGA_DONE_DIR", "postmedia_posted")
+BACKUP_REMOTE = os.environ.get("MEGA_BACKUP_REMOTE", "mega1")
 SESSION = "session/bluesky-session.tar.zst"
 SHOTS = "screenshots"
 RCLONE_CONF = os.path.expanduser("~/.config/rclone/rclone.conf")
@@ -328,17 +329,23 @@ def cmd_row(a):
 def cmd_fetch(a):
     setup_rclone()
     if a.session:
+        # Session archives live only on the dedicated backup remote.
+        media_remote = os.environ.get("RCLONE_REMOTE", "mega")
+        os.environ["RCLONE_REMOTE"] = BACKUP_REMOTE
+        setup_rclone()
         name = backup_name()
         env_set("BACKUP_NAME", name)
         r = rclone("lsf", rp(BACKUP_DIR), "--files-only", timeout=300)
         have = r.stdout.splitlines() if r.returncode == 0 else []
-        log(f"backups in {BACKUP_DIR}/: {have or '(none)'}")
+        log(f"session backups in {BACKUP_REMOTE}:{BACKUP_DIR}/: {have or '(none)'}")
         if name not in have:
-            log(f"no backup named '{name}'")
+            log(f"no session backup named '{name}' on {BACKUP_REMOTE}")
             gh_output("exists", "false")
             return
         gh_output("exists", "true")
         mega_get(f"{BACKUP_DIR}/{name}", SESSION)
+        os.environ["RCLONE_REMOTE"] = media_remote
+        setup_rclone()
     try:
         zip_path = mega_get(mega_find(APK_ZIP), "apk/bluesky-backup.zip")
     except RuntimeError as e:
@@ -667,9 +674,12 @@ def upload_backup():
     """Upload session/bluesky-session.tar.zst to Mega and verify the size. Returns None on success or a status."""
     if not (os.path.exists(SESSION) and os.path.getsize(SESSION)):
         return "failed - backup pack"
+    # Keep account-session archives on the dedicated Mega1 remote, never on media storage.
+    media_remote = os.environ.get("RCLONE_REMOTE", "mega")
+    os.environ["RCLONE_REMOTE"] = BACKUP_REMOTE
     setup_rclone()
     name, local = backup_name(), os.path.getsize(SESSION)
-    log(f"== Mega storage ==\n{rclone('about', rp(), timeout=120).stdout}")
+    log(f"== Session backup storage ({BACKUP_REMOTE}) ==\n{rclone('about', rp(), timeout=120).stdout}")
     dest, last = f"{BACKUP_DIR}/{name}", ""
     for attempt in (1, 2, 3):
         log(f"upload attempt {attempt}: {local} bytes -> {dest}")
@@ -678,10 +688,10 @@ def upload_backup():
         remote_size = next((l.split(";", 1)[0] for l in listing if l.split(";", 1)[-1] == name), "")
         log(f"size on Mega: {remote_size or '<not found>'}")
         if remote_size == str(local):
+            os.environ["RCLONE_REMOTE"] = media_remote
             return None
-        time.sleep(attempt * 20)
-    write_text(f"{SHOTS}/upload_log.txt", last)
-    return "failed - mega storage full" if re.search(r"quota|storage|full|-17", last, re.I) else "failed - backup upload"
+        time.sleep(attempt * 20
+    )
 
 
 def write_result(status):
