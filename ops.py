@@ -119,16 +119,22 @@ def norm_status(s):
 
 
 def accounts():
-    """(worksheet, canonical header list, rows). Each row is a dict of canonical column -> value plus
-    '_row' = the real sheet row number. Rows without a username are skipped."""
+    """Find the Credentials header within the first 10 rows, then return account rows with real sheet row numbers."""
     ws = retry(book().worksheet, "Credentials")
     vals = retry(ws.get_all_values)
-    hdr = [canon(h) for h in (vals[0] if vals else [])]
-    missing = [c for c in COLS if c not in hdr]
-    if missing:
-        die(f"Credentials tab is missing column(s) {missing} (found: {hdr})")
+    header_row = None
+    hdr = []
+    # Sheets may have a title/banner row above the actual column headings.
+    for idx, row in enumerate(vals[:10]):
+        candidate = [canon(h) for h in row]
+        if all(c in candidate for c in COLS):
+            header_row, hdr = idx, candidate
+            break
+    if header_row is None:
+        found = [ [canon(h) for h in row] for row in vals[:10] ]
+        die(f"Credentials tab needs a header row containing {COLS} within its first 10 rows. Found rows: {found}")
     rows = []
-    for n, r in enumerate(vals[1:], 2):
+    for n, r in enumerate(vals[header_row + 1:], header_row + 2):
         d = {}
         for h, v in zip(hdr, r):
             if h and h not in d:
@@ -139,7 +145,6 @@ def accounts():
         if d["username"]:
             rows.append(d)
     return ws, hdr, rows
-
 
 def pick(row, *names):
     return next((row[n] for n in names if row.get(n)), "")
