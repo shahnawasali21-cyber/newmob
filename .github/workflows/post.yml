@@ -51,6 +51,7 @@ jobs:
         run: |
           pip install -q gspread google-auth
           python3 ops.py pending --mode loggedin --limit "${LIMIT:-0}"
+          python3 ops.py images
 
   restore:
     needs: prepare
@@ -102,11 +103,6 @@ jobs:
         if: steps.fetch.outputs.exists == 'true' && inputs.post_videos
         continue-on-error: true
         run: python3 ops.py plan
-
-      - name: Initialize Google Sheets Images catalog
-        if: steps.fetch.outputs.exists == 'true' && inputs.post_videos
-        continue-on-error: true
-        run: python3 ops.py images
 
       - name: Emulator - install, spoof, restore session, post, save session back
         id: emu
