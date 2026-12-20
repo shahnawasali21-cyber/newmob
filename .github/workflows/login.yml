@@ -44,7 +44,7 @@ permissions:
 env:
   GEO_LAT: "43.6532"    # fake GPS used to pass Bluesky's Age Assurance wall (Toronto)
   GEO_LON: "-79.3832"
-  RCLONE_REMOTE: mega   # media/APK remote inside the RCLONE_CONF secret
+  RCLONE_REMOTE: mega1 # APK/session remote; media rows can override with mega2/mega3/mega4
   MEGA_BACKUP_REMOTE: mega1 # dedicated remote for account session archives
   # Mega paths (if the APK zip is not at this exact path, ops.py searches the whole drive for the file name)
   MEGA_APK_ZIP: blueskyapk/bluesky-backup.zip
