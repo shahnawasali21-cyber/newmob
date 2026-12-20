@@ -429,6 +429,33 @@ def _plan():
     return ws, vals, col
 
 
+def album_of(file_name):
+    """Infer album from the media's parent folder; no album column is needed."""
+    path = str(file_name or "").replace("\\", "/").strip("/")
+    parent = posixpath.dirname(path)
+    return parent.lower() if parent else "default-album"
+
+
+def status_owner(status):
+    s = str(status or "").strip()
+    if "|" in s:
+        parts = s.split("|")
+        if parts[0].lower() in ("claimed", "posted"):
+            return norm_user(parts[1]) if len(parts) > 1 else ""
+    return ""
+
+
+def account_link(username):
+    _, _, rows = accounts()
+    row = next((r for r in rows if norm_user(r.get("username")) == norm_user(username)), {})
+    link = pick(row, "link", "website", "profile_link", "bio_link", "url").strip()
+    if not link:
+        return ""
+    if not link.lower().startswith(("https://", "http://")):
+        link = "https://" + link
+    return link
+
+
 def _cell(vals, i, c):
     if not c:
         return ""
@@ -442,32 +469,55 @@ def is_open(status):
 
 
 def claim(kind):
-    """Write 'claimed|user|token' into Status of one open row of this kind and read it back, so parallel jobs
-    never post the same row. Returns a dict or None."""
-    user = os.environ.get("BSKY_USER", "")
+    """Claim a media row only from an album owned by this account or not yet owned."""
+    user = norm_user(os.environ.get("BSKY_USER", ""))
     mark = f"claimed|{user}|{os.environ.get('RUN_TOKEN') or os.getpid()}"
     for _ in range(8):
         ws, vals, col = _plan()
-        cands = [i for i in range(1, len(vals))
-                 if kind_of(_cell(vals, i, col["file_name"])) == kind and is_open(_cell(vals, i, col["status"]))]
-        if not cands:
+        albums = {}
+        for i in range(1, len(vals)):
+            name = _cell(vals, i, col["file_name"])
+            if not kind_of(name):
+                continue
+            album = album_of(name)
+            albums.setdefault(album, []).append(i)
+        allowed = []
+        for album, indexes in albums.items():
+            owners = {status_owner(_cell(vals, i, col["status"])) for i in indexes}
+            owners.discard("")
+            if owners and owners != {user}:
+                continue
+            has_this_user = user in owners
+            available = [i for i in indexes if kind_of(_cell(vals, i, col["file_name"])) == kind
+                         and is_open(_cell(vals, i, col["status"]))]
+            if available:
+                allowed.append((0 if has_this_user else 1, album, available))
+        if not allowed:
             return None
-        i = random.choice(cands[:10])
+        allowed.sort(key=lambda x: (x[0], x[1]))
+        _, album, cands = allowed[0]
+        i = random.choice(cands)
         row = i + 1
         if not is_open(retry(ws.cell, row, col["status"]).value or ""):
             continue
         retry(ws.update_cell, row, col["status"], mark)
         time.sleep(3 + random.random() * 2)
         if (retry(ws.cell, row, col["status"]).value or "").strip() == mark:
+            settings = load_settings()
+            link = account_link(user)
+            add_link = link and random.randint(1, 100) <= settings["link_percentage"]
             return {"row": row, "kind": kind, "file_name": _cell(vals, i, col["file_name"]),
                     "caption": _cell(vals, i, col.get("caption")), "hashtags": _cell(vals, i, col.get("hashtags")),
-                    "album": _cell(vals, i, col.get("album")), "mega_account": _cell(vals, i, col.get("mega_account"))}
+                    "mega_account": _cell(vals, i, col.get("mega_account")), "album_key": album,
+                    "account_link": link if add_link else ""}
     return None
 
 
 def set_status(row, status):
     ws, _, col = _plan()
-    retry(ws.update_cell, row, col["status"], status)
+    username = norm_user(os.environ.get("BSKY_USER", ""))
+    value = f"{status}|{username}" if status.lower() in ("posted", "claimed") else status
+    retry(ws.update_cell, row, col["status"], value)
 
 
 def counts():
