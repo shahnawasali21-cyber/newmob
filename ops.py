@@ -359,6 +359,8 @@ def cmd_fetch(a):
         mega_get(f"{BACKUP_DIR}/{name}", SESSION)
         os.environ["RCLONE_REMOTE"] = media_remote
         setup_rclone()
+    os.environ["RCLONE_REMOTE"] = load_settings()["apk_and_session_backup_remote"]
+    setup_rclone()
     try:
         zip_path = mega_get(mega_find(APK_ZIP), "apk/bluesky-backup.zip")
     except RuntimeError as e:
