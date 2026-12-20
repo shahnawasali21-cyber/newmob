@@ -32,6 +32,7 @@ This code does not implement multi-image carousel publishing, bulk import of rem
 ## GitHub Actions secrets
 - `GSHEET_SA_JSON`: Google service-account JSON with access to the Sheet
 - `SHEET_ID`: spreadsheet ID
-- `RCLONE_CONF`: rclone configuration with one or more named remotes
+- `RCLONE_CONF`: rclone configuration with one or more named remotes, including `[mega]` (APK/media) and `[mega1]` (session backups only)
+- `MEGA_BACKUP_REMOTE` defaults to `mega1`; both login and restore workflows use it for session archives. `RCLONE_REMOTE` remains the media/APK remote.
 
 Rotate any Mega credentials that were pasted into chat or otherwise exposed, and update the secure rclone config secret.
