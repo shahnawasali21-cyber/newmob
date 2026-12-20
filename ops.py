@@ -541,6 +541,11 @@ def claim(kind):
             has_this_user = user in owners
             available = [i for i in indexes if kind_of(_cell(vals, i, col["file_name"])) == kind
                          and is_open(_cell(vals, i, col["status"]))]
+            settings = load_settings()
+            if settings["duplicate_check"] and "media_file" in settings["duplicate_check"]:
+                available = [i for i in available if not any(
+                    j != i and _cell(vals, j, col["file_name"]).strip().lower() == _cell(vals, i, col["file_name"]).strip().lower()
+                    and status_owner(_cell(vals, j, col["status"])) == user for j in range(1, len(vals)))]
             if available:
                 allowed.append((0 if has_this_user else 1, album, available))
         if not allowed:
