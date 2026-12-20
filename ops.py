@@ -159,7 +159,7 @@ def my_row(rows):
 # ============================================================ Mega (rclone)
 def remote():
     """rclone remote name; if RCLONE_REMOTE is not in the config but the config has exactly one remote, use that one."""
-    want = os.environ.get("RCLONE_REMOTE", "mega")
+    want = os.environ.get("RCLONE_REMOTE", "mega1")
     names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
     return want if want in names or len(names) != 1 else names[0]
 
@@ -335,7 +335,7 @@ def cmd_fetch(a):
     setup_rclone()
     if a.session:
         # Session archives live only on the dedicated backup remote.
-        media_remote = os.environ.get("RCLONE_REMOTE", "mega")
+        media_remote = os.environ.get("RCLONE_REMOTE", "mega1")
         os.environ["RCLONE_REMOTE"] = BACKUP_REMOTE
         setup_rclone()
         name = backup_name()
@@ -729,7 +729,7 @@ def upload_backup():
     """Upload session archive to the dedicated Mega1 remote and verify the size."""
     if not (os.path.exists(SESSION) and os.path.getsize(SESSION)):
         return "failed - backup pack"
-    media_remote = os.environ.get("RCLONE_REMOTE", "mega")
+    media_remote = os.environ.get("RCLONE_REMOTE", "mega1")
     os.environ["RCLONE_REMOTE"] = BACKUP_REMOTE
     setup_rclone()
     name, local = backup_name(), os.path.getsize(SESSION)
