@@ -379,6 +379,8 @@ VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm")
 DEFAULT_SETTINGS = [
     ["apk_and_session_backup_remote", "mega1", "Dedicated APK/session backup remote"],
     ["default_media_remote", "mega2", "Default image/video remote; PostPlan mega_account may override"],
+    ["upload_folder", "redgif", "Source folder for queued images/videos"],
+    ["done_folder", "redgifm", "Move successfully posted media here to prevent reposting"],
     ["available_mega_remotes", "mega1,mega2,mega3,mega4,mega5,mega6,mega7,mega8,mega9,mega10", "Remotes configured in rclone"],
     ["images_percent", "30", "Image share; image/video percentages normalized"],
     ["videos_percent", "70", "Video share; image/video percentages normalized"],
@@ -434,6 +436,8 @@ def load_settings():
     settings = {
         "apk_and_session_backup_remote": backup,
         "default_media_remote": media,
+        "upload_folder": val("upload_folder", default="redgif").strip().strip("/") or "redgif",
+        "done_folder": val("done_folder", "posted_folder", default="redgifm").strip().strip("/") or "redgifm",
         "available_mega_remotes": available,
         "images_percent": _int(val("images_percent", "image_post_percentage", default="30"), 30),
         "videos_percent": _int(val("videos_percent", "video_post_percentage", default="70"), 70),
@@ -600,10 +604,11 @@ def post_download(item):
         die(f"PostPlan mega_account '{item_remote}' is not in Settings available_mega_remotes")
     setup_rclone()
     name = item["file_name"].strip().strip("/")
+    upload_folder = settings["upload_folder"]
     try:
-        src = mega_find(f"{POST_DIR}/{name}", root=POST_DIR)
+        src = mega_find(f"{upload_folder}/{name}", root=upload_folder)
     except RuntimeError:
-        src = mega_find(posixpath.basename(name))
+        src = mega_find(posixpath.basename(name), root=upload_folder)
     item["mega_path"] = src
     item["mega_remote"] = remote()
     return mega_get(src, os.path.join("media", "src_" + posixpath.basename(name)))
@@ -613,10 +618,15 @@ def post_move_done(item):
     name = item["file_name"].strip().strip("/")
     if item.get("mega_remote"):
         os.environ["RCLONE_REMOTE"] = item["mega_remote"]
-    src = item.get("mega_path") or f"{POST_DIR}/{name}"
-    r = rclone("moveto", rp(src), rp(f"{DONE_DIR}/{name}"), timeout=300)
-    log(f"moved on Mega: {src} -> {DONE_DIR}/{name}" if r.returncode == 0
-        else "WARNING: could not move the file on Mega (status is already 'posted'): " + tail(r, 200))
+    src = item.get("mega_path") or f"{load_settings()['upload_folder']}/{name}"
+    done_folder = load_settings()["done_folder"]
+    dest = f"{done_folder}/{name}"
+    r = rclone("moveto", rp(src), rp(dest), timeout=300)
+    if r.returncode == 0:
+        log(f"moved on Mega: {src} -> {dest}")
+        return True
+    log("WARNING: Bluesky post succeeded but Mega move failed; keeping row posted to prevent duplicate posting: " + tail(r, 200))
+    return False
 
 
 def ensure_images_tab():
