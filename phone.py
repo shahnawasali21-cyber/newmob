@@ -684,7 +684,10 @@ def media_attached(r, kind):
 
 def post_one(item, idx):
     kind = item["kind"]
-    caption = build_caption(item["caption"], item["hashtags"])
+    caption_text = item["caption"]
+    if item.get("account_link"):
+        caption_text = (caption_text.rstrip() + "\n\n" + item["account_link"]).strip()
+    caption = build_caption(caption_text, item["hashtags"])
     log("caption:", repr(caption[:120]))
     src = ops.post_download(item)
     push_media(prep_video(src) if kind == "video" else prep_image(src), kind)
