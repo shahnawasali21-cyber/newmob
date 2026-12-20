@@ -52,7 +52,6 @@ jobs:
         run: |
           pip install -q gspread google-auth
           python3 ops.py pending --mode loggedin --limit "${LIMIT:-0}"
-          python3 ops.py images
 
   restore:
     needs: prepare
