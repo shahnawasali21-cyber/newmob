@@ -407,8 +407,14 @@ def _int(v, default):
         return default
 
 
+SETTINGS_CACHE = None
+
+
 def load_settings():
-    """Read key/value rows from Settings, accepting legacy aliases."""
+    """Read Settings once per process; repeated Sheets API reads were stalling plan/counts."""
+    global SETTINGS_CACHE
+    if SETTINGS_CACHE is not None:
+        return SETTINGS_CACHE
     import gspread
     b = book()
     try:
@@ -455,6 +461,8 @@ def load_settings():
         for remote_name in (backup, media):
             if remote_name not in configured:
                 die(f"Settings remote '{remote_name}' absent from RCLONE_CONF. Configured: {configured}")
+    SETTINGS_CACHE = settings
+    log("Settings loaded once and cached for this process")
     return settings
 
 
