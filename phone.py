@@ -783,12 +783,14 @@ def post_all():
         log(f"[{i}/{len(kinds)}] claimed row {item['row']}: {item['file_name']} ({item['kind']})")
         try:
             post_one(item, i)
+            # Bluesky confirms the post first; then archive source media from Settings upload_folder
+            # into Settings done_folder. Mark posted even if Mega move fails to prevent reposting.
+            ops.post_move_done(item)
             ops.set_status(item["row"], "posted")
             summary["posted"] += 1
             summary["images" if item["kind"] == "image" else "videos"] += 1
             fails = 0
-            log("POSTED")
-            ops.post_move_done(item)
+            log("POSTED and status updated")
         except Exception as e:
             log("FAILED:", f"{type(e).__name__}: {e}")
             try:
