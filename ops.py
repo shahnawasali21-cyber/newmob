@@ -297,8 +297,7 @@ def cmd_pending(a):
     for r in rows:
         done = norm_status(r["status"]) == "loggedin"
         if a.mode == "loggedin":
-            if done:
-                out.append(r["_row"])
+            if done:                out.append(r["_row"])
         elif not done:
             if is_blocked(r) and not a.include_blocked:
                 skipped += 1
@@ -386,7 +385,7 @@ DEFAULT_SETTINGS = [
     ["videos_percent", "30", "Video share; image/video percentages normalized"],
     ["posts_per_account", "5", "Posts per account per run"],
     ["profile_setup", "FALSE", "Apply profile fields from Credentials"],
-    ["manual_review_before_post", "TRUE", "Only READY PostPlan rows are eligible"],
+    ["manual_review_before_post", "FALSE", "Automatic posting; no READY approval required"],
     ["images_per_post", "1", "Images per post; current Android path supports 1"],
     ["link_enabled_image", "TRUE", "Allow account link in image captions"],
     ["link_enabled_video", "TRUE", "Allow account link in video captions"],
@@ -449,7 +448,7 @@ def load_settings():
         "videos_percent": _int(val("videos_percent", "video_post_percentage", default="30"), 30),
         "posts_per_account": _int(val("posts_per_account", default="5"), 5),
         "profile_setup_enabled": flag(val("profile_setup_enabled", "profile_setup", default="FALSE")),
-        "manual_review_before_post": flag(val("manual_review_before_post", default="TRUE"), True),
+        "manual_review_before_post": flag(val("manual_review_before_post", default="FALSE"), False),
         "images_per_post": min(4, max(1, _int(val("images_per_post", default="1"), 1))),
         "link_enabled_image": flag(val("link_enabled_image", default="TRUE"), True),
         "link_enabled_video": flag(val("link_enabled_video", default="TRUE"), True),
@@ -526,10 +525,8 @@ def _cell(vals, i, c):
 
 
 def is_open(status):
+    # Automatic posting: no manual READY approval needed.
     s = canon(status)
-    settings = load_settings()
-    if settings["manual_review_before_post"]:
-        return s == "ready"
     return s in ("", "pending", "new", "todo", "ready") or (os.environ.get("RETRY_FAILED") == "true" and s == "failed")
 
 
@@ -597,8 +594,7 @@ def counts():
     for i in range(1, len(vals)):
         k = kind_of(_cell(vals, i, col["file_name"]))
         if k and is_open(_cell(vals, i, col["status"])):
-            out[k] += 1
-    return out
+            out[k] += 1    return out
 
 
 def post_download(item):
@@ -897,8 +893,7 @@ def main():
     x.add_argument("--include-blocked", action="store_true")
     x = s.add_parser("row"); x.set_defaults(f=cmd_row)
     x.add_argument("row", type=int); x.add_argument("--device", default="random"); x.add_argument("--restore", action="store_true")
-    x = s.add_parser("fetch"); x.set_defaults(f=cmd_fetch); x.add_argument("--session", action="store_true")
-    s.add_parser("plan").set_defaults(f=cmd_plan)
+    x = s.add_parser("fetch"); x.set_defaults(f=cmd_fetch); x.add_argument("--session", action="store_true")    s.add_parser("plan").set_defaults(f=cmd_plan)
     s.add_parser("images").set_defaults(f=cmd_images)
     s.add_parser("patch-avd").set_defaults(f=cmd_patch_avd)
     x = s.add_parser("finish"); x.set_defaults(f=cmd_finish); x.add_argument("mode", choices=["login", "restore"])
