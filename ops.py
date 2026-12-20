@@ -428,7 +428,7 @@ def load_settings():
         return default if v == "" else str(v).strip().lower() in ("true", "1", "yes", "on", "enabled")
     backup = val("apk_and_session_backup_remote", "backup_remote", default="mega1").strip() or "mega1"
     media = val("default_media_remote", "media_remote", default="mega2").strip() or "mega2"
-    available = [x.strip() for x in re.split(r"[,;\\s]+", val("available_mega_remotes", default="mega1,mega2,mega3,mega4,mega5")) if x.strip()]
+    available = [x.strip() for x in re.split(r"[,;\s]+", val("available_mega_remotes", default="mega1,mega2,mega3,mega4,mega5")) if x.strip()]
     settings = {
         "apk_and_session_backup_remote": backup,
         "default_media_remote": media,
@@ -444,7 +444,7 @@ def load_settings():
         "link_percentage": min(100, _int(val("link_percentage", default="20"), 20)),
         "duplicate_check": val("duplicate_check", default="media_file + account_username + status").lower(),
     }
-    configured = re.findall(r"^\\[(.+?)\\]", read_text(os.environ.get("RCLONE_CONF") or RCLONE_CONF), re.M)
+    configured = re.findall(r"^\[(.+?)\]", read_text(os.environ.get("RCLONE_CONF") or RCLONE_CONF), re.M)
     if configured:
         for remote_name in (backup, media):
             if remote_name not in configured:
