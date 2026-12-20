@@ -355,9 +355,14 @@ POSTPLAN_TAB, SETTINGS_TAB = "PostPlan", "Settings"
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp")
 VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm")
 DEFAULT_SETTINGS = [
-    ["images_percent", "30", "Share of posts that are images (only the ratio to videos_percent matters)"],
-    ["videos_percent", "70", "Share of posts that are videos"],
-    ["posts_per_account", "5", "Posts per account per run (the workflow input max_videos overrides this when not 0)"],
+    ["images_percent", "30", "Image post share; image + video percentages are normalized"],
+    ["videos_percent", "70", "Video post share; image + video percentages are normalized"],
+    ["posts_per_account", "5", "Posts per account per run (workflow max_videos overrides when not 0)"],
+    ["profile_setup_enabled", "TRUE", "TRUE updates profile fields from Credentials; FALSE skips profile changes"],
+    ["images_per_post", "1", "Requested image count per post (1-4; current Android posting path supports 1)"],
+    ["link_enabled_image", "TRUE", "Allow account link in image captions when link percentage selects it"],
+    ["link_enabled_video", "TRUE", "Allow account link in video captions when link percentage selects it"],
+    ["link_percentage", "25", "Percent of eligible posts to include the account-specific link (0-100)"],
 ]
 
 
@@ -385,7 +390,12 @@ def load_settings():
     raw = {canon(r[0]): (r[1] if len(r) > 1 else "") for r in retry(ws.get_all_values)[1:] if r and r[0].strip()}
     return {"images_percent": _int(raw.get("images_percent"), 30),
             "videos_percent": _int(raw.get("videos_percent"), 70),
-            "posts_per_account": _int(raw.get("posts_per_account"), 5)}
+            "posts_per_account": _int(raw.get("posts_per_account"), 5),
+            "profile_setup_enabled": str(raw.get("profile_setup_enabled", "TRUE")).strip().lower() in ("true", "1", "yes", "on"),
+            "images_per_post": min(4, max(1, _int(raw.get("images_per_post"), 1))),
+            "link_enabled_image": str(raw.get("link_enabled_image", "TRUE")).strip().lower() in ("true", "1", "yes", "on"),
+            "link_enabled_video": str(raw.get("link_enabled_video", "TRUE")).strip().lower() in ("true", "1", "yes", "on"),
+            "link_percentage": min(100, _int(raw.get("link_percentage"), 25))}
 
 
 def plan_types(n, img_pct, vid_pct):
@@ -443,7 +453,8 @@ def claim(kind):
         time.sleep(3 + random.random() * 2)
         if (retry(ws.cell, row, col["status"]).value or "").strip() == mark:
             return {"row": row, "kind": kind, "file_name": _cell(vals, i, col["file_name"]),
-                    "caption": _cell(vals, i, col.get("caption")), "hashtags": _cell(vals, i, col.get("hashtags"))}
+                    "caption": _cell(vals, i, col.get("caption")), "hashtags": _cell(vals, i, col.get("hashtags")),
+                    "album": _cell(vals, i, col.get("album")), "mega_account": _cell(vals, i, col.get("mega_account"))}
     return None
 
 
@@ -463,28 +474,71 @@ def counts():
 
 
 def post_download(item):
+    """Fetch one media row from its designated rclone remote (mega_account column, optional)."""
     for old in glob.glob("media/*"):
         os.remove(old)
+    item_remote = (item.get("mega_account") or "").strip()
+    if item_remote:
+        os.environ["RCLONE_REMOTE"] = item_remote
+    setup_rclone()
     name = item["file_name"].strip().strip("/")
     try:
         src = mega_find(f"{POST_DIR}/{name}", root=POST_DIR)
-    except RuntimeError:                                  # not in postmedia/ at all: look anywhere on the drive
+    except RuntimeError:
         src = mega_find(posixpath.basename(name))
     item["mega_path"] = src
+    item["mega_remote"] = remote()
     return mega_get(src, os.path.join("media", "src_" + posixpath.basename(name)))
 
 
 def post_move_done(item):
     name = item["file_name"].strip().strip("/")
+    if item.get("mega_remote"):
+        os.environ["RCLONE_REMOTE"] = item["mega_remote"]
     src = item.get("mega_path") or f"{POST_DIR}/{name}"
     r = rclone("moveto", rp(src), rp(f"{DONE_DIR}/{name}"), timeout=300)
     log(f"moved on Mega: {src} -> {DONE_DIR}/{name}" if r.returncode == 0
         else "WARNING: could not move the file on Mega (status is already 'posted'): " + tail(r, 200))
 
 
+def ensure_images_tab():
+    """Create a Google-Sheets Images catalog and seed it from image rows in PostPlan."""
+    import gspread
+    b = book()
+    headers = ["file_name", "caption", "album", "hashtags", "mega_account", "status", "source_postplan_row"]
+    try:
+        ws = retry(b.worksheet, "Images")
+    except gspread.WorksheetNotFound:
+        ws = retry(b.add_worksheet, "Images", 1000, len(headers))
+        retry(ws.update, range_name="A1", values=[headers])
+        log("created Images tab (native Sheets filter + pagination)")
+    vals = retry(ws.get_all_values)
+    if not vals:
+        retry(ws.update, range_name="A1", values=[headers])
+        vals = [headers]
+    existing = {canon(r[0]) for r in vals[1:] if r and r[0].strip()}
+    _, pv, pc = _plan()
+    add = []
+    for i in range(1, len(pv)):
+        name = _cell(pv, i, pc["file_name"])
+        if not name or not name.lower().endswith(IMAGE_EXT) or canon(name) in existing:
+            continue
+        add.append([name, _cell(pv, i, pc.get("caption")), _cell(pv, i, pc.get("album")),
+                    _cell(pv, i, pc.get("hashtags")), _cell(pv, i, pc.get("mega_account")),
+                    _cell(pv, i, pc["status"]), str(i + 1)])
+    if add:
+        retry(ws.append_rows, add, value_input_option="USER_ENTERED")
+    log(f"Images tab ready; seeded {len(add)} new image row(s), existing rows preserved")
+
+
 def cmd_plan(_):
     print(load_settings())
     print(counts())
+
+
+def cmd_images(_):
+    ensure_images_tab()
+    print("Images tab initialized/synced. Use Google Sheets filters and native pagination for catalog browsing.")
 
 
 # ============================================================ profile (AT Protocol, no UI)
@@ -545,7 +599,9 @@ def build_bio(bio, link):
 
 
 def set_profile():
-    """Returns a status string; never raises for expected problems."""
+    """Returns a status string; respects the profile_setup_enabled Sheet setting."""
+    if not load_settings()["profile_setup_enabled"]:
+        return "skipped - profile_setup_enabled is FALSE in Settings"
     _, _, rows = accounts()
     row = my_row(rows)
     if not row:
@@ -703,6 +759,7 @@ def main():
     x.add_argument("row", type=int); x.add_argument("--device", default="random"); x.add_argument("--restore", action="store_true")
     x = s.add_parser("fetch"); x.set_defaults(f=cmd_fetch); x.add_argument("--session", action="store_true")
     s.add_parser("plan").set_defaults(f=cmd_plan)
+    s.add_parser("images").set_defaults(f=cmd_images)
     s.add_parser("patch-avd").set_defaults(f=cmd_patch_avd)
     x = s.add_parser("finish"); x.set_defaults(f=cmd_finish); x.add_argument("mode", choices=["login", "restore"])
     x = s.add_parser("apply"); x.set_defaults(f=cmd_apply); x.add_argument("dir", nargs="?", default="results")
