@@ -556,7 +556,8 @@ def claim(kind):
         if (retry(ws.cell, row, col["status"]).value or "").strip() == mark:
             settings = load_settings()
             link = account_link(user)
-            add_link = link and random.randint(1, 100) <= settings["link_percentage"]
+            link_allowed = settings["link_enabled_image"] if kind == "image" else settings["link_enabled_video"]
+            add_link = link and link_allowed and random.randint(1, 100) <= settings["link_percentage"]
             return {"row": row, "kind": kind, "file_name": _cell(vals, i, col["file_name"]),
                     "caption": _cell(vals, i, col.get("caption")), "hashtags": _cell(vals, i, col.get("hashtags")),
                     "mega_account": _cell(vals, i, col.get("mega_account")), "album_key": album,
