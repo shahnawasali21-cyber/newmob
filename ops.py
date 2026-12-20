@@ -671,10 +671,9 @@ def set_profile():
 
 # ============================================================ finish / apply
 def upload_backup():
-    """Upload session/bluesky-session.tar.zst to Mega and verify the size. Returns None on success or a status."""
+    """Upload session archive to the dedicated Mega1 remote and verify the size."""
     if not (os.path.exists(SESSION) and os.path.getsize(SESSION)):
         return "failed - backup pack"
-    # Keep account-session archives on the dedicated Mega1 remote, never on media storage.
     media_remote = os.environ.get("RCLONE_REMOTE", "mega")
     os.environ["RCLONE_REMOTE"] = BACKUP_REMOTE
     setup_rclone()
@@ -682,17 +681,18 @@ def upload_backup():
     log(f"== Session backup storage ({BACKUP_REMOTE}) ==\n{rclone('about', rp(), timeout=120).stdout}")
     dest, last = f"{BACKUP_DIR}/{name}", ""
     for attempt in (1, 2, 3):
-        log(f"upload attempt {attempt}: {local} bytes -> {dest}")
+        log(f"upload attempt {attempt}: {local} bytes -> {BACKUP_REMOTE}:{dest}")
         _, last = mega_put(SESSION, dest)
         listing = rclone("lsf", "--format", "sp", rp(BACKUP_DIR), timeout=120).stdout.splitlines()
         remote_size = next((l.split(";", 1)[0] for l in listing if l.split(";", 1)[-1] == name), "")
-        log(f"size on Mega: {remote_size or '<not found>'}")
+        log(f"size on Mega1: {remote_size or '<not found>'}")
         if remote_size == str(local):
             os.environ["RCLONE_REMOTE"] = media_remote
             return None
-        time.sleep(attempt * 20
-    )
-
+        time.sleep(attempt * 20)
+    write_text(f"{SHOTS}/upload_log.txt", last)
+    os.environ["RCLONE_REMOTE"] = media_remote
+    return "failed - mega1 storage full" if re.search(r"quota|storage|full|-17", last, re.I) else "failed - mega1 backup upload"
 
 def write_result(status):
     row, user = int(os.environ["BSKY_ROW"]), os.environ["BSKY_USER"]
