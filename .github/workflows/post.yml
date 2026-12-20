@@ -103,6 +103,11 @@ jobs:
         continue-on-error: true
         run: python3 ops.py plan
 
+      - name: Initialize Google Sheets Images catalog
+        if: steps.fetch.outputs.exists == 'true' && inputs.post_videos
+        continue-on-error: true
+        run: python3 ops.py images
+
       - name: Emulator - install, spoof, restore session, post, save session back
         id: emu
         if: steps.fetch.outputs.exists == 'true'
