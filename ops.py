@@ -317,6 +317,8 @@ def cmd_row(a):
         p[4] = os.environ["BUILD_OVERRIDE"].strip()
     env_set("BSKY_ROW", a.row)
     env_set("BSKY_USER", r["username"])
+    # Account-specific bio/profile link from Credentials; no URL needed in PostPlan.
+    env_set("BSKY_LINK", pick(r, "bio_link", "profile_link", "website", "link", "url"))
     env_set("BSKY_PASS", r["password"])
     env_set("CHOICE", dev)
     for k, v in zip(DEVICE_VARS, p):
@@ -358,7 +360,7 @@ DEFAULT_SETTINGS = [
     ["images_percent", "30", "Share of posts that are images (only the ratio to videos_percent matters)"],
     ["videos_percent", "70", "Share of posts that are videos"],
     ["posts_per_account", "5", "Posts per account per run (the workflow input max_videos overrides this when not 0)"],
-    ["LINK_PERCENTAGE", "0", "Percentage of posts that include the row link_url/link in their caption (0-100)"],
+    ["LINK_PERCENTAGE", "0", "Percentage of posts that include the account link from Credentials (bio_link/profile_link/website/link/url) in their caption (0-100)"],
 ]
 
 
@@ -446,7 +448,7 @@ def claim(kind):
         if (retry(ws.cell, row, col["status"]).value or "").strip() == mark:
             return {"row": row, "kind": kind, "file_name": _cell(vals, i, col["file_name"]),
                     "caption": _cell(vals, i, col.get("caption")), "hashtags": _cell(vals, i, col.get("hashtags")),
-                    "link_url": _cell(vals, i, col.get("link_url") or col.get("link") or col.get("url"))}
+                    "link_url": _cell(vals, i, col.get("link_url") or col.get("link") or col.get("url")) or os.environ.get("BSKY_LINK", "").strip()}
     return None
 
 
