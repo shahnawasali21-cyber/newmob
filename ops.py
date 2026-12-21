@@ -22,7 +22,6 @@ APK_ZIP = os.environ.get("MEGA_APK_ZIP", "blueskyapk/bluesky-backup.zip")
 BACKUP_DIR = os.environ.get("MEGA_BACKUP_DIR", "blueskybackup")
 POST_DIR = os.environ.get("MEGA_POST_DIR", "postmedia")
 DONE_DIR = os.environ.get("MEGA_DONE_DIR", "postmedia_posted")
-BACKUP_REMOTE = os.environ.get("MEGA_BACKUP_REMOTE", "").strip() or "mega1"
 SESSION = "session/bluesky-session.tar.zst"
 SHOTS = "screenshots"
 RCLONE_CONF = os.path.expanduser("~/.config/rclone/rclone.conf")
@@ -119,22 +118,16 @@ def norm_status(s):
 
 
 def accounts():
-    """Find the Credentials header within the first 10 rows, then return account rows with real sheet row numbers."""
+    """(worksheet, canonical header list, rows). Each row is a dict of canonical column -> value plus
+    '_row' = the real sheet row number. Rows without a username are skipped."""
     ws = retry(book().worksheet, "Credentials")
     vals = retry(ws.get_all_values)
-    header_row = None
-    hdr = []
-    # Sheets may have a title/banner row above the actual column headings.
-    for idx, row in enumerate(vals[:10]):
-        candidate = [canon(h) for h in row]
-        if all(c in candidate for c in COLS):
-            header_row, hdr = idx, candidate
-            break
-    if header_row is None:
-        found = [ [canon(h) for h in row] for row in vals[:10] ]
-        die(f"Credentials tab needs a header row containing {COLS} within its first 10 rows. Found rows: {found}")
+    hdr = [canon(h) for h in (vals[0] if vals else [])]
+    missing = [c for c in COLS if c not in hdr]
+    if missing:
+        die(f"Credentials tab is missing column(s) {missing} (found: {hdr})")
     rows = []
-    for n, r in enumerate(vals[header_row + 1:], header_row + 2):
+    for n, r in enumerate(vals[1:], 2):
         d = {}
         for h, v in zip(hdr, r):
             if h and h not in d:
@@ -145,6 +138,7 @@ def accounts():
         if d["username"]:
             rows.append(d)
     return ws, hdr, rows
+
 
 def pick(row, *names):
     return next((row[n] for n in names if row.get(n)), "")
@@ -158,13 +152,8 @@ def my_row(rows):
 
 # ============================================================ Mega (rclone)
 def remote():
-    """Use explicit remote override, else Settings default media remote."""
-    want = os.environ.get("RCLONE_REMOTE", "").strip()
-    if not want:
-        try:
-            want = load_settings()["default_media_remote"]
-        except Exception:
-            want = "mega2"
+    """rclone remote name; if RCLONE_REMOTE is not in the config but the config has exactly one remote, use that one."""
+    want = os.environ.get("RCLONE_REMOTE", "mega")
     names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
     return want if want in names or len(names) != 1 else names[0]
 
@@ -234,8 +223,6 @@ def setup_rclone():
     names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
     if not names:
         die("RCLONE_CONF secret is empty or has no [remote] section")
-    if remote() not in names:
-        die(f"RCLONE_REMOTE '{remote()}' is not configured. Available remotes: {names}")
     log(f"rclone remotes in config: {names} -> using '{remote()}'")
 
 
@@ -297,7 +284,8 @@ def cmd_pending(a):
     for r in rows:
         done = norm_status(r["status"]) == "loggedin"
         if a.mode == "loggedin":
-            if done:                out.append(r["_row"])
+            if done:
+                out.append(r["_row"])
         elif not done:
             if is_blocked(r) and not a.include_blocked:
                 skipped += 1
@@ -340,26 +328,17 @@ def cmd_row(a):
 def cmd_fetch(a):
     setup_rclone()
     if a.session:
-        # Session archives live only on the dedicated backup remote.
-        media_remote = os.environ.get("RCLONE_REMOTE", "")
-        BACKUP_REMOTE = load_settings()["apk_and_session_backup_remote"]
-        os.environ["RCLONE_REMOTE"] = BACKUP_REMOTE
-        setup_rclone()
         name = backup_name()
         env_set("BACKUP_NAME", name)
         r = rclone("lsf", rp(BACKUP_DIR), "--files-only", timeout=300)
         have = r.stdout.splitlines() if r.returncode == 0 else []
-        log(f"session backups in {BACKUP_REMOTE}:{BACKUP_DIR}/: {have or '(none)'}")
+        log(f"backups in {BACKUP_DIR}/: {have or '(none)'}")
         if name not in have:
-            log(f"no session backup named '{name}' on {BACKUP_REMOTE}")
+            log(f"no backup named '{name}'")
             gh_output("exists", "false")
             return
         gh_output("exists", "true")
         mega_get(f"{BACKUP_DIR}/{name}", SESSION)
-        os.environ["RCLONE_REMOTE"] = media_remote
-        setup_rclone()
-    os.environ["RCLONE_REMOTE"] = load_settings()["apk_and_session_backup_remote"]
-    setup_rclone()
     try:
         zip_path = mega_get(mega_find(APK_ZIP), "apk/bluesky-backup.zip")
     except RuntimeError as e:
@@ -376,21 +355,9 @@ POSTPLAN_TAB, SETTINGS_TAB = "PostPlan", "Settings"
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp")
 VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm")
 DEFAULT_SETTINGS = [
-    ["apk_and_session_backup_remote", "mega1", "Dedicated APK/session backup remote"],
-    ["default_media_remote", "mega2", "Default image/video remote; PostPlan mega_account may override"],
-    ["upload_folder", "redgif", "Source folder for queued images/videos"],
-    ["done_folder", "redgifm", "Move successfully posted media here to prevent reposting"],
-    ["available_mega_remotes", "mega1,mega2,mega3,mega4,mega5,mega6,mega7,mega8,mega9,mega10", "Remotes configured in rclone"],
-    ["images_percent", "70", "Image share; image/video percentages normalized"],
-    ["videos_percent", "30", "Video share; image/video percentages normalized"],
-    ["posts_per_account", "5", "Posts per account per run"],
-    ["profile_setup", "FALSE", "Apply profile fields from Credentials"],
-    ["manual_review_before_post", "FALSE", "Automatic posting; no READY approval required"],
-    ["images_per_post", "1", "Images per post; current Android path supports 1"],
-    ["link_enabled_image", "TRUE", "Allow account link in image captions"],
-    ["link_enabled_video", "TRUE", "Allow account link in video captions"],
-    ["link_percentage", "20", "Percent of eligible posts with account link"],
-    ["duplicate_check", "media_file + account_username + status", "Avoid repeat media/account claims"],
+    ["images_percent", "30", "Share of posts that are images (only the ratio to videos_percent matters)"],
+    ["videos_percent", "70", "Share of posts that are videos"],
+    ["posts_per_account", "5", "Posts per account per run (the workflow input max_videos overrides this when not 0)"],
 ]
 
 
@@ -406,64 +373,19 @@ def _int(v, default):
         return default
 
 
-SETTINGS_CACHE = None
-
-
 def load_settings():
-    """Read Settings once per process; repeated Sheets API reads were stalling plan/counts."""
-    global SETTINGS_CACHE
-    if SETTINGS_CACHE is not None:
-        return SETTINGS_CACHE
     import gspread
     b = book()
     try:
         ws = retry(b.worksheet, SETTINGS_TAB)
     except gspread.WorksheetNotFound:
-        ws = retry(b.add_worksheet, SETTINGS_TAB, 30, 3)
+        ws = retry(b.add_worksheet, SETTINGS_TAB, 20, 3)
         retry(ws.update, range_name="A1", values=[["Setting", "Value", "Notes"]] + DEFAULT_SETTINGS)
-        log("created Settings tab with defaults")
-    vals = retry(ws.get_all_values)
-    raw = {}
-    for row in vals:
-        if not row or not str(row[0]).strip():
-            continue
-        key = canon(row[0])
-        if key in ("setting", "settings", "key", "name"):
-            continue
-        raw[key] = str(row[1]).strip() if len(row) > 1 else ""
-    def val(*keys, default=""):
-        return next((raw[canon(k)] for k in keys if raw.get(canon(k), "") != ""), default)
-    def flag(v, default=False):
-        return default if v == "" else str(v).strip().lower() in ("true", "1", "yes", "on", "enabled")
-    backup = val("apk_and_session_backup_remote", "backup_remote", default="mega1").strip() or "mega1"
-    media = val("default_media_remote", "media_remote", default="mega2").strip() or "mega2"
-    available = [x.strip() for x in re.split(r"[,;\s]+", val("available_mega_remotes", default="mega1,mega2,mega3,mega4,mega5")) if x.strip()]
-    settings = {
-        "apk_and_session_backup_remote": backup,
-        "default_media_remote": media,
-        "upload_folder": val("upload_folder", default="redgif").strip().strip("/") or "redgif",
-        "done_folder": val("done_folder", "posted_folder", default="redgifm").strip().strip("/") or "redgifm",
-        "available_mega_remotes": available,
-        "images_percent": _int(val("images_percent", "image_post_percentage", default="70"), 70),
-        "videos_percent": _int(val("videos_percent", "video_post_percentage", default="30"), 30),
-        "posts_per_account": _int(val("posts_per_account", default="5"), 5),
-        "profile_setup_enabled": flag(val("profile_setup_enabled", "profile_setup", default="FALSE")),
-        "manual_review_before_post": flag(val("manual_review_before_post", default="FALSE"), False),
-        "images_per_post": min(4, max(1, _int(val("images_per_post", default="1"), 1))),
-        "link_enabled_image": flag(val("link_enabled_image", default="TRUE"), True),
-        "link_enabled_video": flag(val("link_enabled_video", default="TRUE"), True),
-        "link_percentage": min(100, _int(val("link_percentage", default="20"), 20)),
-        "duplicate_check": val("duplicate_check", default="media_file + account_username + status").lower(),
-    }
-    configured = re.findall(r"^\[(.+?)\]", read_text(os.environ.get("RCLONE_CONF") or RCLONE_CONF), re.M)
-    if configured:
-        for remote_name in (backup, media):
-            if remote_name not in configured:
-                die(f"Settings remote '{remote_name}' absent from RCLONE_CONF. Configured: {configured}")
-    SETTINGS_CACHE = settings
-    log("Settings loaded once and cached for this process")
-    return settings
-
+        log("created the Settings tab with default values")
+    raw = {canon(r[0]): (r[1] if len(r) > 1 else "") for r in retry(ws.get_all_values)[1:] if r and r[0].strip()}
+    return {"images_percent": _int(raw.get("images_percent"), 30),
+            "videos_percent": _int(raw.get("videos_percent"), 70),
+            "posts_per_account": _int(raw.get("posts_per_account"), 5)}
 
 
 def plan_types(n, img_pct, vid_pct):
@@ -490,33 +412,6 @@ def _plan():
     return ws, vals, col
 
 
-def album_of(file_name):
-    """Infer album from the media's parent folder; no album column is needed."""
-    path = str(file_name or "").replace("\\", "/").strip("/")
-    parent = posixpath.dirname(path)
-    return parent.lower() if parent else "default-album"
-
-
-def status_owner(status):
-    s = str(status or "").strip()
-    if "|" in s:
-        parts = s.split("|")
-        if parts[0].lower() in ("claimed", "posted"):
-            return norm_user(parts[1]) if len(parts) > 1 else ""
-    return ""
-
-
-def account_link(username):
-    _, _, rows = accounts()
-    row = next((r for r in rows if norm_user(r.get("username")) == norm_user(username)), {})
-    link = pick(row, "link", "website", "profile_link", "bio_link", "url").strip()
-    if not link:
-        return ""
-    if not link.lower().startswith(("https://", "http://")):
-        link = "https://" + link
-    return link
-
-
 def _cell(vals, i, c):
     if not c:
         return ""
@@ -525,67 +420,36 @@ def _cell(vals, i, c):
 
 
 def is_open(status):
-    # Automatic posting: no manual READY approval needed.
     s = canon(status)
-    return s in ("", "pending", "new", "todo", "ready") or (os.environ.get("RETRY_FAILED") == "true" and s == "failed")
+    return s in ("", "pending", "new", "todo") or (os.environ.get("RETRY_FAILED") == "true" and s == "failed")
 
 
 def claim(kind):
-    """Claim a media row only from an album owned by this account or not yet owned."""
-    user = norm_user(os.environ.get("BSKY_USER", ""))
+    """Write 'claimed|user|token' into Status of one open row of this kind and read it back, so parallel jobs
+    never post the same row. Returns a dict or None."""
+    user = os.environ.get("BSKY_USER", "")
     mark = f"claimed|{user}|{os.environ.get('RUN_TOKEN') or os.getpid()}"
     for _ in range(8):
         ws, vals, col = _plan()
-        albums = {}
-        for i in range(1, len(vals)):
-            name = _cell(vals, i, col["file_name"])
-            if not kind_of(name):
-                continue
-            album = album_of(name)
-            albums.setdefault(album, []).append(i)
-        allowed = []
-        for album, indexes in albums.items():
-            owners = {status_owner(_cell(vals, i, col["status"])) for i in indexes}
-            owners.discard("")
-            if owners and owners != {user}:
-                continue
-            has_this_user = user in owners
-            available = [i for i in indexes if kind_of(_cell(vals, i, col["file_name"])) == kind
-                         and is_open(_cell(vals, i, col["status"]))]
-            settings = load_settings()
-            if settings["duplicate_check"] and "media_file" in settings["duplicate_check"]:
-                available = [i for i in available if not any(
-                    j != i and _cell(vals, j, col["file_name"]).strip().lower() == _cell(vals, i, col["file_name"]).strip().lower()
-                    and status_owner(_cell(vals, j, col["status"])) == user for j in range(1, len(vals)))]
-            if available:
-                allowed.append((0 if has_this_user else 1, album, available))
-        if not allowed:
+        cands = [i for i in range(1, len(vals))
+                 if kind_of(_cell(vals, i, col["file_name"])) == kind and is_open(_cell(vals, i, col["status"]))]
+        if not cands:
             return None
-        allowed.sort(key=lambda x: (x[0], x[1]))
-        _, album, cands = allowed[0]
-        i = random.choice(cands)
+        i = random.choice(cands[:10])
         row = i + 1
         if not is_open(retry(ws.cell, row, col["status"]).value or ""):
             continue
         retry(ws.update_cell, row, col["status"], mark)
         time.sleep(3 + random.random() * 2)
         if (retry(ws.cell, row, col["status"]).value or "").strip() == mark:
-            settings = load_settings()
-            link = account_link(user)
-            link_allowed = settings["link_enabled_image"] if kind == "image" else settings["link_enabled_video"]
-            add_link = link and link_allowed and random.randint(1, 100) <= settings["link_percentage"]
             return {"row": row, "kind": kind, "file_name": _cell(vals, i, col["file_name"]),
-                    "caption": _cell(vals, i, col.get("caption")), "hashtags": _cell(vals, i, col.get("hashtags")),
-                    "mega_account": _cell(vals, i, col.get("mega_account")), "album_key": album,
-                    "account_link": link if add_link else ""}
+                    "caption": _cell(vals, i, col.get("caption")), "hashtags": _cell(vals, i, col.get("hashtags"))}
     return None
 
 
 def set_status(row, status):
     ws, _, col = _plan()
-    username = norm_user(os.environ.get("BSKY_USER", ""))
-    value = f"{status}|{username}" if status.lower() in ("posted", "claimed") else status
-    retry(ws.update_cell, row, col["status"], value)
+    retry(ws.update_cell, row, col["status"], status)
 
 
 def counts():
@@ -594,83 +458,33 @@ def counts():
     for i in range(1, len(vals)):
         k = kind_of(_cell(vals, i, col["file_name"]))
         if k and is_open(_cell(vals, i, col["status"])):
-            out[k] += 1    return out
+            out[k] += 1
+    return out
 
 
 def post_download(item):
-    """Fetch one media row from its designated rclone remote (mega_account column, optional)."""
     for old in glob.glob("media/*"):
         os.remove(old)
-    item_remote = (item.get("mega_account") or "").strip()
-    settings = load_settings()
-    os.environ["RCLONE_REMOTE"] = item_remote or settings["default_media_remote"]
-    if item_remote and item_remote not in settings["available_mega_remotes"]:
-        die(f"PostPlan mega_account '{item_remote}' is not in Settings available_mega_remotes")
-    setup_rclone()
     name = item["file_name"].strip().strip("/")
-    upload_folder = settings["upload_folder"]
     try:
-        src = mega_find(f"{upload_folder}/{name}", root=upload_folder)
-    except RuntimeError:
-        src = mega_find(posixpath.basename(name), root=upload_folder)
+        src = mega_find(f"{POST_DIR}/{name}", root=POST_DIR)
+    except RuntimeError:                                  # not in postmedia/ at all: look anywhere on the drive
+        src = mega_find(posixpath.basename(name))
     item["mega_path"] = src
-    item["mega_remote"] = remote()
     return mega_get(src, os.path.join("media", "src_" + posixpath.basename(name)))
 
 
 def post_move_done(item):
     name = item["file_name"].strip().strip("/")
-    if item.get("mega_remote"):
-        os.environ["RCLONE_REMOTE"] = item["mega_remote"]
-    src = item.get("mega_path") or f"{load_settings()['upload_folder']}/{name}"
-    done_folder = load_settings()["done_folder"]
-    dest = f"{done_folder}/{name}"
-    r = rclone("moveto", rp(src), rp(dest), timeout=300)
-    if r.returncode == 0:
-        log(f"moved on Mega: {src} -> {dest}")
-        return True
-    log("WARNING: Bluesky post succeeded but Mega move failed; keeping row posted to prevent duplicate posting: " + tail(r, 200))
-    return False
-
-
-def ensure_images_tab():
-    """Create a Google-Sheets Images catalog and seed it from image rows in PostPlan."""
-    import gspread
-    b = book()
-    headers = ["file_name", "caption", "album", "hashtags", "mega_account", "status", "source_postplan_row"]
-    try:
-        ws = retry(b.worksheet, "Images")
-    except gspread.WorksheetNotFound:
-        ws = retry(b.add_worksheet, "Images", 1000, len(headers))
-        retry(ws.update, range_name="A1", values=[headers])
-        log("created Images tab (native Sheets filter + pagination)")
-    vals = retry(ws.get_all_values)
-    if not vals:
-        retry(ws.update, range_name="A1", values=[headers])
-        vals = [headers]
-    existing = {canon(r[0]) for r in vals[1:] if r and r[0].strip()}
-    _, pv, pc = _plan()
-    add = []
-    for i in range(1, len(pv)):
-        name = _cell(pv, i, pc["file_name"])
-        if not name or not name.lower().endswith(IMAGE_EXT) or canon(name) in existing:
-            continue
-        add.append([name, _cell(pv, i, pc.get("caption")), _cell(pv, i, pc.get("album")),
-                    _cell(pv, i, pc.get("hashtags")), _cell(pv, i, pc.get("mega_account")),
-                    _cell(pv, i, pc["status"]), str(i + 1)])
-    if add:
-        retry(ws.append_rows, add, value_input_option="USER_ENTERED")
-    log(f"Images tab ready; seeded {len(add)} new image row(s), existing rows preserved")
+    src = item.get("mega_path") or f"{POST_DIR}/{name}"
+    r = rclone("moveto", rp(src), rp(f"{DONE_DIR}/{name}"), timeout=300)
+    log(f"moved on Mega: {src} -> {DONE_DIR}/{name}" if r.returncode == 0
+        else "WARNING: could not move the file on Mega (status is already 'posted'): " + tail(r, 200))
 
 
 def cmd_plan(_):
     print(load_settings())
     print(counts())
-
-
-def cmd_images(_):
-    ensure_images_tab()
-    print("Images tab initialized/synced. Use Google Sheets filters and native pagination for catalog browsing.")
 
 
 # ============================================================ profile (AT Protocol, no UI)
@@ -731,9 +545,7 @@ def build_bio(bio, link):
 
 
 def set_profile():
-    """Returns a status string; respects the profile_setup_enabled Sheet setting."""
-    if not load_settings()["profile_setup_enabled"]:
-        return "skipped - profile_setup_enabled is FALSE in Settings"
+    """Returns a status string; never raises for expected problems."""
     _, _, rows = accounts()
     row = my_row(rows)
     if not row:
@@ -796,29 +608,25 @@ def set_profile():
 
 # ============================================================ finish / apply
 def upload_backup():
-    """Upload session archive to the dedicated Mega1 remote and verify the size."""
+    """Upload session/bluesky-session.tar.zst to Mega and verify the size. Returns None on success or a status."""
     if not (os.path.exists(SESSION) and os.path.getsize(SESSION)):
         return "failed - backup pack"
-    media_remote = os.environ.get("RCLONE_REMOTE", "")
-    BACKUP_REMOTE = load_settings()["apk_and_session_backup_remote"]
-    os.environ["RCLONE_REMOTE"] = BACKUP_REMOTE
     setup_rclone()
     name, local = backup_name(), os.path.getsize(SESSION)
-    log(f"== Session backup storage ({BACKUP_REMOTE}) ==\n{rclone('about', rp(), timeout=120).stdout}")
+    log(f"== Mega storage ==\n{rclone('about', rp(), timeout=120).stdout}")
     dest, last = f"{BACKUP_DIR}/{name}", ""
     for attempt in (1, 2, 3):
-        log(f"upload attempt {attempt}: {local} bytes -> {BACKUP_REMOTE}:{dest}")
+        log(f"upload attempt {attempt}: {local} bytes -> {dest}")
         _, last = mega_put(SESSION, dest)
         listing = rclone("lsf", "--format", "sp", rp(BACKUP_DIR), timeout=120).stdout.splitlines()
         remote_size = next((l.split(";", 1)[0] for l in listing if l.split(";", 1)[-1] == name), "")
-        log(f"size on Mega1: {remote_size or '<not found>'}")
+        log(f"size on Mega: {remote_size or '<not found>'}")
         if remote_size == str(local):
-            os.environ["RCLONE_REMOTE"] = media_remote
             return None
         time.sleep(attempt * 20)
     write_text(f"{SHOTS}/upload_log.txt", last)
-    os.environ["RCLONE_REMOTE"] = media_remote
-    return "failed - mega1 storage full" if re.search(r"quota|storage|full|-17", last, re.I) else "failed - mega1 backup upload"
+    return "failed - mega storage full" if re.search(r"quota|storage|full|-17", last, re.I) else "failed - backup upload"
+
 
 def write_result(status):
     row, user = int(os.environ["BSKY_ROW"]), os.environ["BSKY_USER"]
@@ -893,8 +701,8 @@ def main():
     x.add_argument("--include-blocked", action="store_true")
     x = s.add_parser("row"); x.set_defaults(f=cmd_row)
     x.add_argument("row", type=int); x.add_argument("--device", default="random"); x.add_argument("--restore", action="store_true")
-    x = s.add_parser("fetch"); x.set_defaults(f=cmd_fetch); x.add_argument("--session", action="store_true")    s.add_parser("plan").set_defaults(f=cmd_plan)
-    s.add_parser("images").set_defaults(f=cmd_images)
+    x = s.add_parser("fetch"); x.set_defaults(f=cmd_fetch); x.add_argument("--session", action="store_true")
+    s.add_parser("plan").set_defaults(f=cmd_plan)
     s.add_parser("patch-avd").set_defaults(f=cmd_patch_avd)
     x = s.add_parser("finish"); x.set_defaults(f=cmd_finish); x.add_argument("mode", choices=["login", "restore"])
     x = s.add_parser("apply"); x.set_defaults(f=cmd_apply); x.add_argument("dir", nargs="?", default="results")

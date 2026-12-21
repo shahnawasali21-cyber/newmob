@@ -684,10 +684,7 @@ def media_attached(r, kind):
 
 def post_one(item, idx):
     kind = item["kind"]
-    caption_text = item["caption"]
-    if item.get("account_link"):
-        caption_text = (caption_text.rstrip() + "\n\n" + item["account_link"]).strip()
-    caption = build_caption(caption_text, item["hashtags"])
+    caption = build_caption(item["caption"], item["hashtags"])
     log("caption:", repr(caption[:120]))
     src = ops.post_download(item)
     push_media(prep_video(src) if kind == "video" else prep_image(src), kind)
@@ -783,14 +780,12 @@ def post_all():
         log(f"[{i}/{len(kinds)}] claimed row {item['row']}: {item['file_name']} ({item['kind']})")
         try:
             post_one(item, i)
-            # Bluesky confirms the post first; then archive source media from Settings upload_folder
-            # into Settings done_folder. Mark posted even if Mega move fails to prevent reposting.
-            ops.post_move_done(item)
             ops.set_status(item["row"], "posted")
             summary["posted"] += 1
             summary["images" if item["kind"] == "image" else "videos"] += 1
             fails = 0
-            log("POSTED and status updated")
+            log("POSTED")
+            ops.post_move_done(item)
         except Exception as e:
             log("FAILED:", f"{type(e).__name__}: {e}")
             try:
