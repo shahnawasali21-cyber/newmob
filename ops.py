@@ -16,7 +16,7 @@ Env: GSHEET_SA_JSON, SHEET_ID (optional), RCLONE_CONF, MEGA_APK_ZIP, MEGA_BACKUP
 import argparse, glob, io, json, os, posixpath, random, re, subprocess, sys, tempfile, time
 import urllib.error, urllib.parse, urllib.request, zipfile
 
-DEFAULT_SHEET_ID = "1z0vvEOO8IVtwT38kM8Tkhvd81SaOMz6nU8HtvnHqoWQ"
+DEFAULT_SHEET_ID = "1x1NvDQnNeEnbG-UIuMoPJg0wV4eeZgV1OqhZyWSs9mM"
 COLS = ["password", "username", "status", "device"]
 APK_ZIP = os.environ.get("MEGA_APK_ZIP", "blueskyapk/bluesky-backup.zip")
 BACKUP_DIR = os.environ.get("MEGA_BACKUP_DIR", "blueskybackup")
