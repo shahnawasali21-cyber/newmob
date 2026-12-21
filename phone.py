@@ -325,8 +325,8 @@ def session_save_back():
         session_pack("session/new-session.tar.zst", min_size=50000)
     except Exception as e:
         return log(f"WARNING: new session archive not usable ({e}) - Mega backup left unchanged")
-    ops.mega_put(ops.SESSION, f"{ops.BACKUP_DIR}/{name}.prev")
-    ok, out = ops.mega_put("session/new-session.tar.zst", f"{ops.BACKUP_DIR}/{name}", retries=5)
+    ops.mega_put(ops.SESSION, f"{ops.BACKUP_DIR}/{name}.prev", remote_name=os.environ.get("MEGA_BACKUP_REMOTE", "mega1"))
+    ok, out = ops.mega_put("session/new-session.tar.zst", f"{ops.BACKUP_DIR}/{name}", retries=5, remote_name=os.environ.get("MEGA_BACKUP_REMOTE", "mega1"))
     log(f"session saved back to Mega as '{name}' (old one kept as .prev)" if ok else "WARNING: could not save the session back to Mega: " + out[-200:])
 
 
