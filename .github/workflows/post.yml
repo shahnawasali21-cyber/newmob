@@ -29,8 +29,7 @@ permissions:
 env:
   GEO_LAT: "43.6532"    # fake GPS used to pass Bluesky's Age Assurance wall (Toronto)
   GEO_LON: "-79.3832"
-  RCLONE_REMOTE: mega1 # APK/session remote; media rows can override with mega2/mega3/mega4
-  MEGA_BACKUP_REMOTE: mega1 # dedicated remote for account session archives
+  RCLONE_REMOTE: mega   # name of the [remote] inside the RCLONE_CONF secret
   MEGA_APK_ZIP: blueskyapk/bluesky-backup.zip
   MEGA_BACKUP_DIR: blueskybackup
   MEGA_POST_DIR: postmedia
@@ -61,7 +60,7 @@ jobs:
     timeout-minutes: 150
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 2
       matrix:
         row: ${{ fromJSON(needs.prepare.outputs.rows) }}
     env:
