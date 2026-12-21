@@ -386,7 +386,12 @@ def load_settings():
         ws = retry(b.add_worksheet, SETTINGS_TAB, 20, 3)
         retry(ws.update, range_name="A1", values=[["Setting", "Value", "Notes"]] + DEFAULT_SETTINGS)
         log("created the Settings tab with default values")
-    raw = {canon(r[0]): (r[1] if len(r) > 1 else "") for r in retry(ws.get_all_values)[1:] if r and r[0].strip()}
+    values = retry(ws.get_all_values)
+    raw = {canon(r[0]): (r[1] if len(r) > 1 else "") for r in values[1:] if r and r[0].strip()}
+    if "profile_setup_enabled" not in raw:
+        retry(ws.append_row, ["PROFILE_SETUP_ENABLED", "TRUE", "TRUE = update profiles for accounts not marked updated; FALSE = skip profile setup"])
+        raw["profile_setup_enabled"] = "TRUE"
+        log("added PROFILE_SETUP_ENABLED=TRUE to the existing Settings tab")
     return {"images_percent": _int(raw.get("images_percent"), 30),
             "videos_percent": _int(raw.get("videos_percent"), 70),
             "posts_per_account": _int(raw.get("posts_per_account"), 5),
@@ -682,6 +687,12 @@ def cmd_apply(a):
     if not files:
         return log("no result files - nothing to write")
     ws, hdr, rows = accounts()
+    if "profile_status" not in hdr:
+        ws.update_cell(1, len(hdr) + 1, "profile_status")
+        hdr.append("profile_status")
+        for account in rows:
+            account.setdefault("profile_status", "")
+        log("added profile_status tracking column to Credentials")
     by_row, cells = {r["_row"]: r for r in rows}, []
     for p in files:
         res = json.load(open(p, encoding="utf-8"))
