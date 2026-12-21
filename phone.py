@@ -576,18 +576,28 @@ def norm_tags(raw):
     return out
 
 
-def build_caption(text, tags_raw):
+def build_caption(text, tags_raw, link_url=""):
     d, tags = ascii_clean(text).replace("\n", " "), norm_tags(tags_raw)
-    join = lambda d, g: "\n\n".join(x for x in (d, " ".join(g)) if x)
+    link = (link_url or "").strip()
+    join = lambda d, g: "\n\n".join(x for x in (d, " ".join(g), link) if x)
     c = join(d, tags)
     if len(c) <= LIMIT:
         return c
-    room = LIMIT - len(join("", tags)) - 2
-    c = join(d[:room - 3].rstrip() + "...", tags) if room > 20 else join("", tags)
+    # Keep the link intact; shorten description and drop hashtags only if needed.
+    suffix = join("", tags)
+    room = LIMIT - len(suffix) - (2 if suffix and d else 0) - (len(link) + 2 if link else 0)
+    if room > 20:
+        d = d[:room - 3].rstrip() + "..."
+        c = join(d, tags)
+    else:
+        d = ""
+        c = join(d, tags)
     while len(c) > LIMIT and tags:
         tags.pop()
-        c = join("", tags)
-    return c[:LIMIT]
+        c = join(d, tags)
+    if len(c) > LIMIT:
+        c = link[:LIMIT]
+    return c
 
 
 def ffmpeg(args, timeout):
@@ -684,7 +694,11 @@ def media_attached(r, kind):
 
 def post_one(item, idx):
     kind = item["kind"]
-    caption = build_caption(item["caption"], item["hashtags"])
+    cfg = ops.load_settings()
+    link_url = item.get("link_url", "").strip()
+    add_link = bool(link_url) and random.random() < cfg["LINK_PERCENTAGE"] / 100.0
+    caption = build_caption(item["caption"], item["hashtags"], link_url if add_link else "")
+    log("Caption link included: " + str(cfg["LINK_PERCENTAGE"]) + "%" if add_link else "Caption link omitted: " + str(cfg["LINK_PERCENTAGE"]) + "%")
     log("caption:", repr(caption[:120]))
     src = ops.post_download(item)
     push_media(prep_video(src) if kind == "video" else prep_image(src), kind)
