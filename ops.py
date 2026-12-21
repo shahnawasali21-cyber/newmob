@@ -361,6 +361,7 @@ DEFAULT_SETTINGS = [
     ["videos_percent", "70", "Share of posts that are videos"],
     ["posts_per_account", "5", "Posts per account per run (the workflow input max_videos overrides this when not 0)"],
     ["LINK_PERCENTAGE", "0", "Percentage of posts that include the account link from Credentials (bio_link/profile_link/website/link/url) in their caption (0-100)"],
+    ["PROFILE_SETUP_ENABLED", "TRUE", "TRUE = update profiles for accounts not marked updated; FALSE = skip profile setup"],
 ]
 
 
@@ -389,7 +390,8 @@ def load_settings():
     return {"images_percent": _int(raw.get("images_percent"), 30),
             "videos_percent": _int(raw.get("videos_percent"), 70),
             "posts_per_account": _int(raw.get("posts_per_account"), 5),
-            "LINK_PERCENTAGE": min(100, _int(raw.get("link_percentage"), 0))}
+            "LINK_PERCENTAGE": min(100, _int(raw.get("link_percentage"), 0)),
+            "PROFILE_SETUP_ENABLED": str(raw.get("profile_setup_enabled", "TRUE")).strip().lower() in ("true", "1", "yes", "on")}
 
 
 def plan_types(n, img_pct, vid_pct):
@@ -550,21 +552,31 @@ def build_bio(bio, link):
 
 
 def set_profile():
-    """Returns a status string; never raises for expected problems."""
-    _, _, rows = accounts()
+    """Update only accounts not already marked updated; Settings can disable profile setup."""
+    cfg = load_settings()
+    if not cfg["PROFILE_SETUP_ENABLED"]:
+        return "skipped - PROFILE_SETUP_ENABLED is FALSE", ""
+    ws, hdr, rows = accounts()
     row = my_row(rows)
     if not row:
-        return "skipped - account row not found in the sheet"
+        return "skipped - account row not found in the sheet", ""
+    previous = norm_status(pick(row, "profile_status", "profile_setup_status"))
+    if previous in ("updated", "profilesaved"):
+        return "skipped - profile already updated in Credentials", "updated"
+    # Ensure the tracking column exists so the result can be persisted after this run.
+    if "profile_status" not in hdr:
+        ws.update_cell(1, len(hdr) + 1, "profile_status")
+        hdr.append("profile_status")
     user, password = os.environ.get("BSKY_USER", ""), os.environ.get("BSKY_PASS") or row["password"]
     name = pick(row, "display_name", "displayname", "name")
     bio, avatar = pick(row, "bio"), pick(row, "avatar", "avatar_url", "avatar_file")
     link, pronouns = pick(row, "bio_link", "biolink", "link"), os.environ.get("PRONOUNS", "she/her")
     if not (name or bio or avatar or link or pronouns):
-        return "skipped - nothing to set"
+        return "skipped - nothing to set", ""
     try:
         s = http("POST", "https://bsky.social/xrpc/com.atproto.server.createSession", {"identifier": user, "password": password})
     except RuntimeError as e:
-        return f"failed - api login: {e}"
+        return f"failed - api login: {e}", ""
     did, pds = s["did"], "https://bsky.social"
     for svc in (s.get("didDoc") or {}).get("service", []):
         if svc.get("id", "").endswith("#atproto_pds"):
@@ -607,8 +619,8 @@ def set_profile():
     try:
         http("POST", f"{pds}/xrpc/com.atproto.repo.putRecord", body, headers=auth)
     except RuntimeError as e:
-        return f"failed - save profile: {e}"
-    return "profile saved - avatar failed" if avatar_failed else "profile saved"
+        return f"failed - save profile: {e}", ""
+    return ("profile saved - avatar failed", "") if avatar_failed else ("profile saved", "updated")
 
 
 # ============================================================ finish / apply
@@ -633,10 +645,11 @@ def upload_backup():
     return "failed - mega storage full" if re.search(r"quota|storage|full|-17", last, re.I) else "failed - backup upload"
 
 
-def write_result(status):
+def write_result(status, profile_status=""):
     row, user = int(os.environ["BSKY_ROW"]), os.environ["BSKY_USER"]
     write_text(f"results/result-{row}.json", json.dumps(
-        {"row": row, "username": user, "status": status, "device": os.environ.get("CHOICE", "")}))
+        {"row": row, "username": user, "status": status, "device": os.environ.get("CHOICE", ""),
+         "profile_status": profile_status}))
     log(f"row {row}: result '{status}' recorded")
 
 
@@ -650,16 +663,17 @@ def cmd_finish(a):
             return log("emulator/infrastructure problem - leaving this row unchanged")
         return write_result(status)
     final = status or "failed - emulator error"
+    profile_mark = ""
     if status == "logged in":
         try:
-            p = set_profile()
+            p, profile_mark = set_profile()
         except Exception as e:
             p = f"failed - {type(e).__name__}: {e}"
         write_text(f"{SHOTS}/profile_status.txt", p)
         log("profile: " + p)
         final = upload_backup() or final
     log("final status for row: " + final)
-    write_result(final)
+    write_result(final, profile_mark)
 
 
 def cmd_apply(a):
@@ -675,7 +689,7 @@ def cmd_apply(a):
         if not r or r["username"] != res["username"]:
             log(f"skip {p}: row {res['row']} no longer matches the sheet")
             continue
-        for k in ("status", "device"):
+        for k in ("status", "device", "profile_status"):
             v = (res.get(k) or "").strip()
             if v and v != r[k]:
                 cells.append({"range": gspread.utils.rowcol_to_a1(res["row"], hdr.index(k) + 1), "values": [[v]]})
