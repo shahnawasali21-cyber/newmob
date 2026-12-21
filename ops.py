@@ -151,11 +151,44 @@ def my_row(rows):
 
 
 # ============================================================ Mega (rclone)
-def remote():
-    """rclone remote name; if RCLONE_REMOTE is not in the config but the config has exactly one remote, use that one."""
-    want = os.environ.get("RCLONE_REMOTE", "mega")
+def remote(preferred=None):
+    """Resolve a remote; APK and account backups use mega1 by default."""
     names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
-    return want if want in names or len(names) != 1 else names[0]
+    want = preferred or os.environ.get("RCLONE_REMOTE") or os.environ.get("MEGA_BACKUP_REMOTE", "mega1")
+    if want in names:
+        return want
+    if len(names) == 1:
+        return names[0]
+    die(f"rclone remote '{want}' is not configured (available: {names})")
+
+
+def media_remotes():
+    """Configured media remotes; mega1 is reserved for APK and account backups."""
+    names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
+    pool = [x.strip() for x in os.environ.get("MEGA_MEDIA_REMOTES", "").split(",") if x.strip()]
+    if not pool:
+        pool = [n for n in names if re.fullmatch(r"mega\d+", n, re.I) and int(n[4:]) >= 2]
+    bad = [n for n in pool if n not in names or n.lower() == "mega1"]
+    if bad:
+        die(f"MEGA_MEDIA_REMOTES contains unavailable/reserved remotes {bad}; config has {names}")
+    if not pool:
+        die("No media remotes found; add [mega2], [mega3], ... to RCLONE_CONF")
+    return pool
+
+
+def choose_media_remote(item):
+    explicit = (item.get("mega_account") or "").strip()
+    pool = media_remotes()
+    if explicit:
+        if explicit not in pool:
+            die(f"PostPlan mega_account '{explicit}' is not in media remotes {pool}")
+        chosen = explicit
+    else:
+        name = (item.get("file_name") or "").strip()
+        chosen = pool[sum(name.encode("utf-8")) % len(pool)]
+    item["mega_remote"] = chosen
+    log(f"media file '{item.get('file_name')}' uses remote '{chosen}'")
+    return chosen
 
 
 TRANSIENT = re.compile(r"previous auth keys failed|unexpected end of JSON|too many requests|EAGAIN|temporarily|"
@@ -207,8 +240,8 @@ def rclone(*args, timeout=900, attempts=4):
         time.sleep(8 * attempt + random.random() * 4)
 
 
-def rp(path=""):
-    return f"{remote()}:{path.strip('/')}"
+def rp(path="", remote_name=None):
+    return f"{remote(remote_name)}:{path.strip('/')}"
 
 
 def tail(r, n=300):
@@ -223,20 +256,21 @@ def setup_rclone():
     names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
     if not names:
         die("RCLONE_CONF secret is empty or has no [remote] section")
-    log(f"rclone remotes in config: {names} -> using '{remote()}'")
+    media_pool = [n for n in names if re.fullmatch(r"mega\d+", n, re.I) and int(n[4:]) >= 2]
+    log(f"rclone remotes in config: {names}; backup/APK remote='{remote(os.environ.get('MEGA_BACKUP_REMOTE', 'mega1'))}'; media pool={media_pool}")
 
 
-def mega_find(path, root=""):
+def mega_find(path, root="", remote_name=None):
     """Real remote path of a file. Tries the exact path first; if it is not there, searches the whole drive
     (or `root`) for a file with the same name, shallowest match first."""
     path = path.strip("/")
     d, base = posixpath.split(path)
-    r = rclone("lsf", rp(d), "--files-only", timeout=120)
+    r = rclone("lsf", rp(d, remote_name), "--files-only", timeout=120)
     if r.returncode == 0 and base in r.stdout.splitlines():
         return path
     where = root.strip("/") or "the whole Mega drive"
     log(f"'{path}' is not at that exact path - searching {where} for '{base}'")
-    r = rclone("lsf", rp(root), "-R", "--files-only", "--max-depth", "4", timeout=300)
+    r = rclone("lsf", rp(root, remote_name), "-R", "--files-only", "--max-depth", "4", timeout=300)
     if r.returncode != 0:
         raise RuntimeError("Mega listing failed: " + tail(r))
     hits = sorted((p for p in r.stdout.splitlines() if posixpath.basename(p).lower() == base.lower()),
@@ -245,25 +279,25 @@ def mega_find(path, root=""):
         found = (root.strip("/") + "/" if root.strip("/") else "") + hits[0]
         log(f"found it at '{found}'" + (f" ({len(hits)} matches, using the shallowest)" if len(hits) > 1 else ""))
         return found
-    top = rclone("lsf", rp(), "--max-depth", "1", timeout=300)
+    top = rclone("lsf", rp("", remote_name), "--max-depth", "1", timeout=300)
     names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
-    raise RuntimeError(f"'{base}' is not on rclone remote '{remote()}'. Top level of that remote has: "
+    raise RuntimeError(f"'{base}' is not on rclone remote '{remote(remote_name)}'. Top level of that remote has: "
                        f"{', '.join(top.stdout.split()[:25]) or '(nothing)'}. Remotes in the RCLONE_CONF secret: {names}. "
                        f"If the file lives on another remote set RCLONE_REMOTE in the workflow env; otherwise check the path/name "
                        f"(MEGA_APK_ZIP, MEGA_POST_DIR or the file_name in the sheet).")
 
 
-def mega_get(remote_path, local):
+def mega_get(remote_path, local, remote_name=None):
     os.makedirs(os.path.dirname(local) or ".", exist_ok=True)
-    r = rclone("copyto", rp(remote_path), local, "--stats", "10s", "--stats-one-line", timeout=900)
+    r = rclone("copyto", rp(remote_path, remote_name), local, "--stats", "10s", "--stats-one-line", timeout=900)
     if r.returncode != 0 or not os.path.exists(local):
         raise RuntimeError(f"download of '{remote_path}' failed: " + tail(r))
     log(f"downloaded {remote_path} ({os.path.getsize(local) / 1e6:.1f} MB)")
     return local
 
 
-def mega_put(local, remote_path, retries=3):
-    r = rclone("copyto", local, rp(remote_path), timeout=600)
+def mega_put(local, remote_path, retries=3, remote_name=None):
+    r = rclone("copyto", local, rp(remote_path, remote_name), timeout=600)
     return r.returncode == 0, (r.stderr or "") + (r.stdout or "")
 
 
@@ -329,10 +363,11 @@ def cmd_row(a):
 # ============================================================ commands: Mega fetch
 def cmd_fetch(a):
     setup_rclone()
+    backup_remote = os.environ.get("MEGA_BACKUP_REMOTE", "mega1")
     if a.session:
         name = backup_name()
         env_set("BACKUP_NAME", name)
-        r = rclone("lsf", rp(BACKUP_DIR), "--files-only", timeout=300)
+        r = rclone("lsf", rp(BACKUP_DIR, backup_remote), "--files-only", timeout=300)
         have = r.stdout.splitlines() if r.returncode == 0 else []
         log(f"backups in {BACKUP_DIR}/: {have or '(none)'}")
         if name not in have:
@@ -340,9 +375,9 @@ def cmd_fetch(a):
             gh_output("exists", "false")
             return
         gh_output("exists", "true")
-        mega_get(f"{BACKUP_DIR}/{name}", SESSION)
+        mega_get(f"{BACKUP_DIR}/{name}", SESSION, backup_remote)
     try:
-        zip_path = mega_get(mega_find(APK_ZIP), "apk/bluesky-backup.zip")
+        zip_path = mega_get(mega_find(APK_ZIP, remote_name=backup_remote), "apk/bluesky-backup.zip", backup_remote)
     except RuntimeError as e:
         die(str(e))
     with zipfile.ZipFile(zip_path) as z:
@@ -449,7 +484,8 @@ def claim(kind):
         if (retry(ws.cell, row, col["status"]).value or "").strip() == mark:
             return {"row": row, "kind": kind, "file_name": _cell(vals, i, col["file_name"]),
                     "caption": _cell(vals, i, col.get("caption")), "hashtags": _cell(vals, i, col.get("hashtags")),
-                    "link_url": _cell(vals, i, col.get("link_url") or col.get("link") or col.get("url")) or os.environ.get("BSKY_LINK", "").strip()}
+                    "link_url": _cell(vals, i, col.get("link_url") or col.get("link") or col.get("url")) or os.environ.get("BSKY_LINK", "").strip(),
+                    "mega_account": _cell(vals, i, col.get("mega_account") or col.get("mega_remote") or col.get("remote"))}
     return None
 
 
@@ -472,18 +508,19 @@ def post_download(item):
     for old in glob.glob("media/*"):
         os.remove(old)
     name = item["file_name"].strip().strip("/")
+    media_remote = choose_media_remote(item)
     try:
-        src = mega_find(f"{POST_DIR}/{name}", root=POST_DIR)
-    except RuntimeError:                                  # not in postmedia/ at all: look anywhere on the drive
-        src = mega_find(posixpath.basename(name))
+        src = mega_find(f"{POST_DIR}/{name}", root=POST_DIR, remote_name=media_remote)
+    except RuntimeError:
+        src = mega_find(posixpath.basename(name), remote_name=media_remote)
     item["mega_path"] = src
-    return mega_get(src, os.path.join("media", "src_" + posixpath.basename(name)))
+    return mega_get(src, os.path.join("media", "src_" + posixpath.basename(name)), media_remote)
 
 
 def post_move_done(item):
     name = item["file_name"].strip().strip("/")
     src = item.get("mega_path") or f"{POST_DIR}/{name}"
-    r = rclone("moveto", rp(src), rp(f"{DONE_DIR}/{name}"), timeout=300)
+    r = rclone("moveto", rp(src, item.get("mega_remote")), rp(f"{DONE_DIR}/{name}", item.get("mega_remote")), timeout=300)
     log(f"moved on Mega: {src} -> {DONE_DIR}/{name}" if r.returncode == 0
         else "WARNING: could not move the file on Mega (status is already 'posted'): " + tail(r, 200))
 
@@ -594,7 +631,8 @@ def set_profile():
             else:
                 setup_rclone()
                 with tempfile.TemporaryDirectory() as td:
-                    path = mega_get(mega_find(avatar, os.environ.get("MEGA_AVATAR_DIR", "")), os.path.join(td, "avatar"))
+                    avatar_remote = os.environ.get("MEGA_AVATAR_REMOTE", media_remotes()[0])
+                    path = mega_get(mega_find(avatar, os.environ.get("MEGA_AVATAR_DIR", ""), avatar_remote), os.path.join(td, "avatar"), avatar_remote)
                     img = open(path, "rb").read()
             img, mime = shrink(img)
             up = http("POST", f"{pds}/xrpc/com.atproto.repo.uploadBlob", img, headers={**auth, "Content-Type": mime})
@@ -626,12 +664,13 @@ def upload_backup():
         return "failed - backup pack"
     setup_rclone()
     name, local = backup_name(), os.path.getsize(SESSION)
-    log(f"== Mega storage ==\n{rclone('about', rp(), timeout=120).stdout}")
+    backup_remote = os.environ.get("MEGA_BACKUP_REMOTE", "mega1")
+    log(f"== Mega backup storage ({backup_remote}) ==\n{rclone('about', rp('', backup_remote), timeout=120).stdout}")
     dest, last = f"{BACKUP_DIR}/{name}", ""
     for attempt in (1, 2, 3):
         log(f"upload attempt {attempt}: {local} bytes -> {dest}")
-        _, last = mega_put(SESSION, dest)
-        listing = rclone("lsf", "--format", "sp", rp(BACKUP_DIR), timeout=120).stdout.splitlines()
+        _, last = mega_put(SESSION, dest, remote_name=backup_remote)
+        listing = rclone("lsf", "--format", "sp", rp(BACKUP_DIR, backup_remote), timeout=120).stdout.splitlines()
         remote_size = next((l.split(";", 1)[0] for l in listing if l.split(";", 1)[-1] == name), "")
         log(f"size on Mega: {remote_size or '<not found>'}")
         if remote_size == str(local):
