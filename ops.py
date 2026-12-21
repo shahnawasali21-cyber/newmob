@@ -361,7 +361,6 @@ DEFAULT_SETTINGS = [
     ["videos_percent", "70", "Share of posts that are videos"],
     ["posts_per_account", "5", "Posts per account per run (the workflow input max_videos overrides this when not 0)"],
     ["LINK_PERCENTAGE", "0", "Percentage of posts that include the account link from Credentials (bio_link/profile_link/website/link/url) in their caption (0-100)"],
-    ["PROFILE_SETUP_ENABLED", "TRUE", "TRUE = update profiles for accounts not marked updated; FALSE = skip profile setup"],
 ]
 
 
@@ -388,15 +387,10 @@ def load_settings():
         log("created the Settings tab with default values")
     values = retry(ws.get_all_values)
     raw = {canon(r[0]): (r[1] if len(r) > 1 else "") for r in values[1:] if r and r[0].strip()}
-    if "profile_setup_enabled" not in raw:
-        retry(ws.append_row, ["PROFILE_SETUP_ENABLED", "TRUE", "TRUE = update profiles for accounts not marked updated; FALSE = skip profile setup"])
-        raw["profile_setup_enabled"] = "TRUE"
-        log("added PROFILE_SETUP_ENABLED=TRUE to the existing Settings tab")
     return {"images_percent": _int(raw.get("images_percent"), 30),
             "videos_percent": _int(raw.get("videos_percent"), 70),
             "posts_per_account": _int(raw.get("posts_per_account"), 5),
-            "LINK_PERCENTAGE": min(100, _int(raw.get("link_percentage"), 0)),
-            "PROFILE_SETUP_ENABLED": str(raw.get("profile_setup_enabled", "TRUE")).strip().lower() in ("true", "1", "yes", "on")}
+            "LINK_PERCENTAGE": min(100, _int(raw.get("link_percentage"), 0))}
 
 
 def plan_types(n, img_pct, vid_pct):
@@ -557,10 +551,7 @@ def build_bio(bio, link):
 
 
 def set_profile():
-    """Update only accounts not already marked updated; Settings can disable profile setup."""
-    cfg = load_settings()
-    if not cfg["PROFILE_SETUP_ENABLED"]:
-        return "skipped - PROFILE_SETUP_ENABLED is FALSE", ""
+    """Update only accounts whose Credentials profile_status is not already updated."""
     ws, hdr, rows = accounts()
     row = my_row(rows)
     if not row:
