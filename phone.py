@@ -682,7 +682,10 @@ def build_caption(text, tags_raw, link_url="", cta=""):
     body, call = ascii_clean(text), ascii_clean(cta)
     full_link = (link_url or "").strip()
     display_link = re.sub(r"^https?://", "", full_link, flags=re.I)
+    # Keep the existing fixed tags, then append account/PostPlan tags selected in Settings.
     fixed_tags = ["#amateur", "#finnish", "#redhead", "#smalltits"]
+    fixed_tags.extend(norm_tags(tags_raw))
+    fixed_tags = list(dict((tag.lower(), tag) for tag in fixed_tags).values())
     marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
 
     if display_link:
@@ -833,6 +836,7 @@ def post_one(item, idx):
     caption = build_caption(item["caption"], item.get("hashtags", ""), link_url if add_link else "", item.get("cta", ""))
     log("Credentials/profile link included" if add_link else "Credentials/profile link omitted", f"(LINK_PERCENTAGE={cfg['LINK_PERCENTAGE']}%)")
     log("caption source:", item.get("caption_source", "PostPlan fallback"))
+    log("hashtags source:", item.get("hashtags_source", "Settings selection"), "| tags:", item.get("hashtags", ""))
     log("caption:", repr(caption[:350]))
     src = ops.post_download(item)
     push_media(prep_video(src) if kind == "video" else prep_image(src), kind)
