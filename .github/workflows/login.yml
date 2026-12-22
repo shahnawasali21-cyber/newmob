@@ -103,6 +103,12 @@ jobs:
           curl -fsSL https://rclone.org/install.sh | sudo bash > /dev/null
           python3 ops.py fetch
 
+      - name: Cache Android emulator system image (API-specific)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_HOME }}/system-images/android-${{ inputs.api_level }}/google_apis/x86_64
+          key: android-system-image-${{ runner.os }}-${{ inputs.api_level }}-google-apis-x86_64
+
       - name: Emulator - install Bluesky, spoof device, log in, save session
         id: emu
         continue-on-error: true
