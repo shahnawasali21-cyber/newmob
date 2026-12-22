@@ -450,6 +450,12 @@ def load_settings():
         retry(ws.update, range_name="A1", values=[["Setting", "Value", "Notes"]] + DEFAULT_SETTINGS)
         log("created the Settings tab with default values")
     values = retry(ws.get_all_values)
+    present = {canon(r[0]) for r in values[1:] if r and r[0].strip()}
+    missing_defaults = [row for row in DEFAULT_SETTINGS if canon(row[0]) not in present]
+    if missing_defaults:
+        retry(ws.append_rows, missing_defaults, value_input_option="RAW")
+        log("added missing Settings rows:", [row[0] for row in missing_defaults])
+        values = retry(ws.get_all_values)
     raw = {canon(r[0]): (r[1] if len(r) > 1 else "") for r in values[1:] if r and r[0].strip()}
     return {"images_percent": _int(raw.get("images_percent"), 30),
             "videos_percent": _int(raw.get("videos_percent"), 70),
