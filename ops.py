@@ -536,9 +536,19 @@ def description_caption(account):
     caption = entry["caption"]
     cta = random.choice(entry["ctas"]) if entry["ctas"] else ""
     username = (account.get("username") or os.environ.get("BSKY_USER", "")).strip().lstrip("@")
-    name = pick(account, "name", "display_name", "full_name") or username
+    # Support common Credentials headers; display/full name wins over handle.
+    name = pick(account, "full_name", "fullname", "display_name", "displayname", "name") or username
+    name = name.strip().strip('"').strip("'")
     caption = re.sub(r"(?i)\[(?:your\s+)?name\]|\{(?:your\s+)?name\}", name, caption)
     cta = re.sub(r"(?i)\[(?:your\s+)?name\]|\{(?:your\s+)?name\}", name, cta)
+    caption = re.sub(r"(?i)\[(?:your\s+)?full\s*name\]|\{(?:your\s+)?full\s*name\}", name, caption)
+    cta = re.sub(r"(?i)\[(?:your\s+)?full\s*name\]|\{(?:your\s+)?full\s*name\}", name, cta)
+    # Replace generic hard-coded intro names such as "My name is Nb" with
+    # the posting account's Credentials display/full name, when available.
+    if name and name != username:
+        intro = r'(?i)(\\bmy\\s+name\\s+is\\s+["“]?)[\\w.-]{1,40}(["”]?)'
+        caption = re.sub(intro, lambda m: m.group(1) + name + m.group(2), caption)
+        cta = re.sub(intro, lambda m: m.group(1) + name + m.group(2), cta)
     if username:
         caption = re.sub(r"(?<![\w.+-])@[\w.-]+", "@" + username, caption)
         cta = re.sub(r"(?<![\w.+-])@[\w.-]+", "@" + username, cta)
