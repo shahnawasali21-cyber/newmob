@@ -618,7 +618,7 @@ def norm_tags(raw):
 
 
 def build_caption(text, tags_raw, link_url="", cta=""):
-    """Build a fixed, readable caption: body, CTA, link, then the required hashtags."""
+    """Build caption using one of five randomly selected spacing/layout styles."""
     body, call, link = ascii_clean(text), ascii_clean(cta), (link_url or "").strip()
     fixed_tags = ["#amateur", "#finnish", "#redhead", "#smalltits"]
     marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
@@ -630,17 +630,28 @@ def build_caption(text, tags_raw, link_url="", cta=""):
         call = re.sub(marker, "", call)
         body = re.sub(marker, "", body)
 
-    # Do not duplicate a URL already present in the caption or CTA.
+    # Avoid printing the same URL twice; keep it as a separate component for layout.
     link_line = link if link and link not in call and link not in body else ""
-    suffix = "\n".join(x for x in (call, link_line, " ".join(fixed_tags)) if x)
-    room = max(0, LIMIT - graphemes(suffix) - (1 if body and suffix else 0))
-    body = trim_graphemes(body, room)
-    caption = "\n".join(x.strip() for x in (body, call, link_line, " ".join(fixed_tags)) if x and x.strip())
+    tags_line = " ".join(fixed_tags)
+    styles = [
+        [body, call, link_line, tags_line],
+        [body, "\\n".join(x for x in (call, link_line) if x), tags_line],
+        [body, call, link_line, tags_line],
+        [body, call + (" " + link_line if link_line else ""), tags_line],
+        [body, call, link_line, "\\n".join(fixed_tags)],
+    ]
+    style_index = random.randrange(len(styles))
+    caption = "\\n".join(x.strip() for x in styles[style_index] if x and x.strip())
+    log(f"caption layout style: {style_index + 1}/5")
 
+    # Keep within Bluesky's limit; preserve CTA/link/tags as much as possible.
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        # Preserve required tags; shorten body first, then omit optional CTA/link only as a last resort.
-        caption = "\n".join(x for x in (call, link_line, " ".join(fixed_tags)) if x)
-        caption = trim_graphemes(caption, LIMIT)
+        suffix = "\\n".join(x for x in (call, link_line, tags_line) if x)
+        room = max(0, LIMIT - graphemes(suffix) - (1 if body and suffix else 0))
+        body = trim_graphemes(body, room)
+        caption = "\\n".join(x for x in (body, call, link_line, tags_line) if x and x.strip())
+        if graphemes(caption) > LIMIT:
+            caption = trim_graphemes(caption, LIMIT)
     return caption
 
 def ffmpeg(args, timeout):
