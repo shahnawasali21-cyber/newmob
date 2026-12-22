@@ -642,7 +642,11 @@ def build_caption(text, tags_raw, link_url="", cta=""):
     suffix = "\n".join(x for x in (tag_line, call, link_line) if x)
     room = max(0, LIMIT - graphemes(suffix) - (1 if body and suffix else 0))
     body = trim_graphemes(body, room)
-    caption = "\n".join(x for x in (body, tag_line, call, link_line) if x)
+    # Vary the order of caption parts per post; keep the description, tags, CTA and link.
+    layouts = [(body, tag_line, call, link_line), (body, call, tag_line, link_line),
+               (body, link_line, tag_line, call), (tag_line, body, call, link_line),
+               (body, tag_line, link_line, call)]
+    caption = "\n".join(x for x in random.choice(layouts) if x)
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
         caption = "\n".join(x for x in (tag_line, call, link_line) if x)
         caption = trim_graphemes(caption, LIMIT)
