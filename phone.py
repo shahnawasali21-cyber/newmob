@@ -563,30 +563,66 @@ PHONE = {"video": "/sdcard/Movies/post.mp4", "image": "/sdcard/Pictures/post.jpg
 
 
 def ascii_clean(s):
+    # Keep Unicode (including accented names and emoji); normalize whitespace only.
     s = (s or "").replace("\r", "")
-    return re.sub(r"[ \t]+", " ", s.encode("ascii", "ignore").decode()).strip()
+    return re.sub(r"[ \t]+", " ", s).strip()
+
+
+def graphemes(s):
+    """Approximate Unicode grapheme clusters for Bluesky's visible-character limit."""
+    import unicodedata
+    count, join_next = 0, False
+    for ch in s:
+        if ch == "\u200d":
+            join_next = True
+            continue
+        if ch in ("\ufe0f", "\ufe0e") or unicodedata.combining(ch):
+            continue
+        if join_next:
+            join_next = False
+            continue
+        count += 1
+    return count
+
+
+def trim_graphemes(s, max_count):
+    import unicodedata
+    if max_count <= 0:
+        return ""
+    out, count, join_next = [], 0, False
+    for ch in s:
+        out.append(ch)
+        if ch == "\u200d":
+            join_next = True
+            continue
+        if ch in ("\ufe0f", "\ufe0e") or unicodedata.combining(ch):
+            continue
+        if join_next:
+            join_next = False
+            continue
+        count += 1
+        if count >= max_count:
+            break
+    return "".join(out).rstrip()
 
 
 def norm_tags(raw):
     out = []
     for t in re.split(r"[,\s]+", ascii_clean(raw)):
-        t = "#" + re.sub(r"[^\w]", "", t.lstrip("#"))
-        if len(t) > 1 and t.lower() not in [x.lower() for x in out]:
-            out.append(t)
+        t = "#" + re.sub(r"[^\w]", "", t.lstrip("#"), flags=re.UNICODE)
+        if len(t) > 1 and not t[1:].isdigit() and t.lower() not in [x.lower() for x in out]:
+            t = trim_graphemes(t, 64)
+            if t.lower() not in [x.lower() for x in out]:
+                out.append(t)
     return out
 
 
 def build_caption(text, tags_raw, link_url="", cta=""):
-    """Randomly format description + 1/2 hashtags + extracted CTA + this account's link."""
-    body = ascii_clean(text)
-    call = ascii_clean(cta)
-    link = (link_url or "").strip()
+    """Build a readable caption within Bluesky's 300-grapheme / 3,000-byte limit."""
+    body, call, link = ascii_clean(text), ascii_clean(cta), (link_url or "").strip()
     all_tags = norm_tags(tags_raw)
-    tags = random.sample(all_tags, min(random.choice((1, 2)), len(all_tags))) if all_tags else []
     marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
 
-    # Insert the selected posting account's profile link only when LINK_PERCENTAGE
-    # chose to include it. Otherwise strip placeholders so no wrong/old URL leaks.
     if link:
         call = re.sub(marker, lambda _: link, call)
         body = re.sub(marker, lambda _: link, body)
@@ -594,32 +630,22 @@ def build_caption(text, tags_raw, link_url="", cta=""):
         call = re.sub(marker, "", call)
         body = re.sub(marker, "", body)
 
-    # If CTA text itself already contains the chosen link, do not duplicate it.
-    include_link_line = bool(link) and link not in call and link not in body
-    link_line = link if include_link_line else ""
-    tag_line = " ".join(tags)
-    # Reserve room for CTA, link and hashtags before choosing the layout.
-    max_body = max(0, LIMIT - len(call) - len(link_line) - len(tag_line) - 12)
-    if len(body) > max_body:
-        body = body[:max(0, max_body - 3)].rstrip() + ("..." if max_body >= 3 else "")
-
-    styles = []
-    if tag_line and call:
-        styles.append("\n".join(x for x in (body, tag_line, call, link_line) if x))
-        styles.append("\n".join(x for x in (body, tag_line) if x) + "\n\n" + call + (("\n" + link_line) if link_line else ""))
-        styles.append("\n".join(x for x in (body, tag_line) if x) + "\n" + call + (("\n" + link_line) if link_line else ""))
-    elif call:
-        styles.append("\n\n".join(x for x in (body, call) if x) + (("\n" + link_line) if link_line else ""))
-        styles.append("\n".join(x for x in (body, call, link_line) if x))
-    else:
-        styles.append("\n".join(x for x in (body, tag_line, link_line) if x))
-        styles.append("\n\n".join(x for x in (body, tag_line, link_line) if x))
-
-    caption = random.choice(styles) if styles else ""
-    if len(caption) <= LIMIT:
-        return caption
-    if len(caption) > LIMIT:
-        caption = caption[:LIMIT]
+    link_line = link if link and link not in call and link not in body else ""
+    fixed = "\n".join(x for x in (call, link_line) if x)
+    selected = []
+    for tag in all_tags:
+        trial = " ".join(selected + [tag])
+        reserve = "\n".join(x for x in (fixed, trial) if x)
+        if graphemes(reserve) <= LIMIT and len(reserve.encode("utf-8")) <= 3000:
+            selected.append(tag)
+    tag_line = " ".join(selected)
+    suffix = "\n".join(x for x in (tag_line, call, link_line) if x)
+    room = max(0, LIMIT - graphemes(suffix) - (1 if body and suffix else 0))
+    body = trim_graphemes(body, room)
+    caption = "\n".join(x for x in (body, tag_line, call, link_line) if x)
+    if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
+        caption = "\n".join(x for x in (tag_line, call, link_line) if x)
+        caption = trim_graphemes(caption, LIMIT)
     return caption
 
 def ffmpeg(args, timeout):
