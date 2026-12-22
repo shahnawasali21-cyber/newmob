@@ -621,7 +621,7 @@ def build_caption(text, tags_raw, link_url="", cta=""):
     """Build a fixed, readable caption: body, CTA, link, then the required hashtags."""
     body, call, link = ascii_clean(text), ascii_clean(cta), (link_url or "").strip()
     fixed_tags = ["#amateur", "#finnish", "#redhead", "#smalltits"]
-    marker = r"(?i)\\[(?:your\\s+)?link\\]|\\{(?:your\\s+)?link\\}"
+    marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
 
     if link:
         call = re.sub(marker, lambda _: link, call)
@@ -632,18 +632,14 @@ def build_caption(text, tags_raw, link_url="", cta=""):
 
     # Do not duplicate a URL already present in the caption or CTA.
     link_line = link if link and link not in call and link not in body else ""
-    parts = [body, call, link_line, " ".join(fixed_tags)]
-    caption = "\\n".join(x.strip() for x in parts if x and x.strip())
-
-    # Keep the required hashtags, CTA and link intact; trim only the body first
-    # if Bluesky's 300-grapheme / 3,000-byte limit is exceeded.
-    suffix = "\\n".join(x for x in (call, link_line, " ".join(fixed_tags)) if x)
+    suffix = "\n".join(x for x in (call, link_line, " ".join(fixed_tags)) if x)
     room = max(0, LIMIT - graphemes(suffix) - (1 if body and suffix else 0))
     body = trim_graphemes(body, room)
-    caption = "\\n".join(x.strip() for x in (body, call, link_line, " ".join(fixed_tags)) if x and x.strip())
+    caption = "\n".join(x.strip() for x in (body, call, link_line, " ".join(fixed_tags)) if x and x.strip())
+
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        # Preserve the mandatory hashtags and make the CTA/link as concise as possible.
-        caption = "\\n".join(x for x in (call, link_line, " ".join(fixed_tags)) if x)
+        # Preserve required tags; shorten body first, then omit optional CTA/link only as a last resort.
+        caption = "\n".join(x for x in (call, link_line, " ".join(fixed_tags)) if x)
         caption = trim_graphemes(caption, LIMIT)
     return caption
 
