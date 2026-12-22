@@ -270,30 +270,47 @@ def setup_rclone():
 
 
 def mega_find(path, root="", remote_name=None):
-    """Real remote path of a file. Tries the exact path first; if it is not there, searches the whole drive
-    (or `root`) for a file with the same name, shallowest match first."""
+    """Find a file by exact path, then search its expected folder, then the whole Mega drive."""
     path = path.strip("/")
     d, base = posixpath.split(path)
+
+    # Fast path: expected folder exists and contains the exact filename.
     r = rclone("lsf", rp(d, remote_name), "--files-only", timeout=120)
     if r.returncode == 0 and base in r.stdout.splitlines():
         return path
-    where = root.strip("/") or "the whole Mega drive"
-    log(f"'{path}' is not at that exact path - searching {where} for '{base}'")
-    r = rclone("lsf", rp(root, remote_name), "-R", "--files-only", "--max-depth", "4", timeout=300)
-    if r.returncode != 0:
-        raise RuntimeError("Mega listing failed: " + tail(r))
-    hits = sorted((p for p in r.stdout.splitlines() if posixpath.basename(p).lower() == base.lower()),
-                  key=lambda p: (p.count("/"), p))
-    if hits:
-        found = (root.strip("/") + "/" if root.strip("/") else "") + hits[0]
-        log(f"found it at '{found}'" + (f" ({len(hits)} matches, using the shallowest)" if len(hits) > 1 else ""))
-        return found
+
+    where = root.strip("/")
+    log(f"'{path}' is not at that exact path - searching {where or 'the whole Mega drive'} for '{base}'")
+
+    # Search the configured media folder first. Some Mega accounts may not have
+    # POST_DIR at all, so a failed folder listing should not stop drive-wide search.
+    if where:
+        r = rclone("lsf", rp(where, remote_name), "-R", "--files-only", "--max-depth", "8", timeout=300)
+        if r.returncode == 0:
+            hits = sorted((p for p in r.stdout.splitlines() if posixpath.basename(p).lower() == base.lower()),
+                          key=lambda p: (p.count("/"), p))
+            if hits:
+                found = where + "/" + hits[0]
+                log(f"found it at '{found}'" + (f" ({len(hits)} matches, using the shallowest)" if len(hits) > 1 else ""))
+                return found
+        else:
+            log(f"expected folder '{where}' missing/unlistable on '{remote(remote_name)}'; will search whole drive")
+
+    # Last resort: the file may be stored in a different folder on this same Mega.
+    r = rclone("lsf", rp("", remote_name), "-R", "--files-only", "--max-depth", "8", timeout=300)
+    if r.returncode == 0:
+        hits = sorted((p for p in r.stdout.splitlines() if posixpath.basename(p).lower() == base.lower()),
+                      key=lambda p: (p.count("/"), p))
+        if hits:
+            log(f"found it on the whole drive at '{hits[0]}'" +
+                (f" ({len(hits)} matches, using the shallowest)" if len(hits) > 1 else ""))
+            return hits[0]
+
     top = rclone("lsf", rp("", remote_name), "--max-depth", "1", timeout=300)
-    names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
-    raise RuntimeError(f"'{base}' is not on rclone remote '{remote(remote_name)}'. Top level of that remote has: "
-                       f"{', '.join(top.stdout.split()[:25]) or '(nothing)'}. Remotes in the RCLONE_CONF secret: {names}. "
-                       f"If the file lives on another remote set RCLONE_REMOTE in the workflow env; otherwise check the path/name "
-                       f"(MEGA_APK_ZIP, MEGA_POST_DIR or the file_name in the sheet).")
+    names = re.findall(r"^\\[(.+?)\\]", read_text(RCLONE_CONF), re.M)
+    raise RuntimeError(f"'{base}' is not on rclone remote '{remote(remote_name)}'. "
+                       f"Top level of that remote has: {', '.join(top.stdout.split()[:25]) or '(nothing)'}. "
+                       f"Remotes in the RCLONE_CONF secret: {names}. Check the configured remote/account and filename.")
 
 
 def mega_get(remote_path, local, remote_name=None):
