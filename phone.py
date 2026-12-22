@@ -598,6 +598,10 @@ def build_caption(text, tags_raw, link_url="", cta=""):
     include_link_line = bool(link) and link not in call and link not in body
     link_line = link if include_link_line else ""
     tag_line = " ".join(tags)
+    # Reserve room for CTA, link and hashtags before choosing the layout.
+    max_body = max(0, LIMIT - len(call) - len(link_line) - len(tag_line) - 12)
+    if len(body) > max_body:
+        body = body[:max(0, max_body - 3)].rstrip() + ("..." if max_body >= 3 else "")
 
     styles = []
     if tag_line and call:
@@ -614,11 +618,6 @@ def build_caption(text, tags_raw, link_url="", cta=""):
     caption = random.choice(styles) if styles else ""
     if len(caption) <= LIMIT:
         return caption
-    # Trim body first; keep CTA/link/hashtags intact as far as possible.
-    suffix = "\n".join(x for x in (tag_line, call, link_line) if x)
-    room = max(0, LIMIT - len(suffix) - (2 if body and suffix else 0))
-    body = body[:max(0, room - 3)].rstrip() + ("..." if room >= 3 and len(body) > room else "")
-    caption = random.choice(styles) if styles else body
     if len(caption) > LIMIT:
         caption = caption[:LIMIT]
     return caption
