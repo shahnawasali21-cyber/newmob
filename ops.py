@@ -623,7 +623,7 @@ def _caption_mark_links(text, enabled=True):
     """Flask Caption Studio behavior: replace pasted URLs/domains with the workflow link marker."""
     if not enabled:
         return text
-    pattern = r"(?<![@\\w.-])(https?://|www\\.)?((?:[\\w-]+\\.)+[A-Za-z]{2,})(?::\\d+)?(?:[/?#]\\S*)?"
+    pattern = r"(?<![@\w.-])(https?://|www\.)?((?:[\w-]+\.)+[A-Za-z]{2,})(?::\d+)?(?:[/?#]\S*)?"
 
     def swap(match):
         value = match.group().rstrip(".,!?;:)")
