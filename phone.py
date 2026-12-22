@@ -595,9 +595,14 @@ PHONE = {"video": "/sdcard/Movies/post.mp4", "image": "/sdcard/Pictures/post.jpg
 
 
 def ascii_clean(s):
-    # Decode HTML and turn escaped newline sequences in source text into spaces.
-    s = html.unescape((s or "").replace("\\r", "").replace("\\n", " ").replace("\\N", " "))
-    return re.sub(r"\\s+", " ", s).strip()
+    """Normalize source/CTA text: real line breaks and literal escaped breaks become spaces."""
+    s = html.unescape(s or "")
+    s = s.replace("\\\\r", " ").replace("\\\\n", " ").replace("\\\\N", " ")
+    s = s.replace("\\r", " ").replace("\\n", " ").replace("\\N", " ")
+    s = s.replace("\\r", " ").replace("\\n", " ")
+    s = re.sub(r"[\\r\\t\\n]+", " ", s)
+    s = re.sub(r"\\s+", " ", s)
+    return s.strip()
 
 def graphemes(s):
     """Approximate Unicode grapheme clusters for Bluesky's visible-character limit."""
