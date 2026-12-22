@@ -639,7 +639,7 @@ def build_caption(text, tags_raw, link_url="", cta=""):
         "\n".join(pieces),                                      # 1: each section on its own line
         "\n".join(x for x in (body, cta_link, tags_line) if x), # 2: CTA + link together
         "\n\n".join(pieces),                                # 3: extra blank-line spacing
-        "\n".join(x for x in (body, cta_link, "", tags_line) if x), # 4: CTA/link then blank before tags
+        body + "\n" + cta_link + "\n\n" + tags_line, # 4: CTA/link then blank before tags
         "\n\n".join(x for x in (body, call, link_line, "\n".join(fixed_tags)) if x), # 5: hashtags each line
     ]
     style_index = random.randrange(len(styles))
