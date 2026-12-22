@@ -772,7 +772,16 @@ def description_caption(account, url_override=""):
                 full = caption if has_link or not cta else f"{caption}\n\n{cta}"
                 if not _caption_too_similar(full, used):
                     return {"caption": caption.strip(), "cta": cta.strip(), "source": desc}
-    return {"caption": "", "cta": "", "source": ""}
+    # If the duplicate-history filter exhausted all rewrites, don't silently post
+    # only the link/hashtags. Fall back to the actual selected description text.
+    fallback = random.choice(entries)
+    desc = fallback.get("caption", "").strip()
+    ctas = fallback.get("ctas", [])
+    if url:
+        desc = CAPTION_LINK_MARKER.sub(lambda _: url, desc)
+    cta = random.choice(ctas).strip() if ctas else ""
+    log("caption uniqueness fallback: using source description rather than blank caption")
+    return {"caption": desc, "cta": cta, "source": desc}
 
 
 def reserve_caption(item):
