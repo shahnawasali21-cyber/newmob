@@ -595,17 +595,21 @@ def _caption_too_similar(candidate, existing, threshold=CAPTION_SIMILARITY):
     return False
 
 
-def _caption_history(ws):
-    """Read recent saved/reserved captions; runner SQLite is ephemeral, so history lives in Sheets."""
+def _caption_history_sheet():
+    """Get/create shared history sheet; this persists across ephemeral GitHub runners."""
+    import gspread
     try:
-        history = retry(book().worksheet, CAPTION_HISTORY_TAB)
-    except Exception as e:
-        import gspread
-        if not isinstance(e, gspread.WorksheetNotFound):
-            raise
+        return retry(book().worksheet, CAPTION_HISTORY_TAB)
+    except gspread.WorksheetNotFound:
         history = retry(book().add_worksheet, CAPTION_HISTORY_TAB, 1000, 5)
         retry(history.update, range_name="A1", values=[["caption", "source_description", "username", "state", "created_at"]])
         log("created CaptionHistory tab for cross-run duplicate prevention")
+        return history
+
+
+def _caption_history(ws=None):
+    """Read recent saved/reserved captions; runner SQLite is ephemeral, so history lives in Sheets."""
+    history = ws or _caption_history_sheet()
     last = history.row_count
     if last <= 1:
         return history, []
@@ -705,7 +709,7 @@ def reserve_caption(item):
     if not full:
         return
     try:
-        history, _ = _caption_history(None)
+        history = _caption_history_sheet()
         retry(history.append_row, [full, item.get("caption_source", ""), os.environ.get("BSKY_USER", ""),
                                    "claimed", time.strftime("%Y-%m-%d %H:%M:%S")], value_input_option="RAW")
     except Exception as e:
