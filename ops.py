@@ -535,7 +535,8 @@ def description_caption(account):
     entry = random.choice(entries)
     caption = entry["caption"]
     cta = random.choice(entry["ctas"]) if entry["ctas"] else ""
-    username = (account.get("username") or os.environ.get("BSKY_USER", "")).strip().lstrip("@")
+    # Prefer the exact active workflow handle; sheet entries may be stale or truncated.
+    username = (os.environ.get("BSKY_USER", "") or account.get("username") or "").strip().lstrip("@")
     # Support common Credentials headers; display/full name wins over handle.
     name = pick(account, "full_name", "fullname", "display_name", "displayname", "name") or username
     name = name.strip().strip('"').strip("'")
