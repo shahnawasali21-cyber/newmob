@@ -425,6 +425,7 @@ DEFAULT_SETTINGS = [
     ["LINK_PERCENTAGE", "0", "Percentage of posts that include the account link from Credentials (bio_link/profile_link/website/link/url) in their caption (0-100)"],
     ["AUTO_CAPTIONS_ENABLED", "TRUE", "Generate a caption from the Description tab for each image/video post (TRUE/FALSE)"],
     ["hashtags_source", "credentials", "Hashtags to append: credentials (each account's Credentials.hashtags), postplan (PostPlan.hashtags), both, or none"],
+    ["HASHTAG_POST_PERCENTAGE", "100", "Percentage of posts that include hashtags (0 = no hashtags, 100 = every post; excess tags are dropped whole to fit)"],
 ]
 
 
@@ -462,7 +463,8 @@ def load_settings():
             "posts_per_account": _int(raw.get("posts_per_account"), 5),
             "LINK_PERCENTAGE": min(100, _int(raw.get("link_percentage"), 0)),
             "AUTO_CAPTIONS_ENABLED": str(raw.get("auto_captions_enabled", "true")).strip().lower() in ("1", "true", "yes", "on"),
-            "hashtags_source": str(raw.get("hashtags_source", "credentials")).strip().lower() or "credentials"}
+            "hashtags_source": str(raw.get("hashtags_source", "credentials")).strip().lower() or "credentials",
+            "HASHTAG_POST_PERCENTAGE": min(100, _int(raw.get("hashtag_post_percentage"), 100))}
 
 
 def plan_types(n, img_pct, vid_pct):
