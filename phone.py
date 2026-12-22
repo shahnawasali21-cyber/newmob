@@ -678,60 +678,69 @@ def norm_tags(raw):
 
 
 def build_caption(text, tags_raw, link_url="", cta=""):
-    """Choose a random one of five layouts and fit safely within Bluesky's limits."""
+    """Build one of five readable layouts without sacrificing the description to optional tags."""
     body, call = ascii_clean(text), ascii_clean(cta)
     full_link = (link_url or "").strip()
     display_link = re.sub(r"^https?://", "", full_link, flags=re.I)
-    # Keep the existing fixed tags, then append account/PostPlan tags selected in Settings.
     fixed_tags = ["#amateur", "#finnish", "#redhead", "#smalltits"]
-    fixed_tags.extend(norm_tags(tags_raw))
-    fixed_tags = list(dict((tag.lower(), tag) for tag in fixed_tags).values())
+    optional_tags = [t for t in norm_tags(tags_raw) if t.lower() not in {x.lower() for x in fixed_tags}]
     marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
 
     if display_link:
-        call = re.sub(marker, lambda _: display_link, call)
         body = re.sub(marker, lambda _: display_link, body)
+        call = re.sub(marker, lambda _: display_link, call)
         body = body.replace(full_link, "").replace(display_link, "").strip()
         call = call.replace(full_link, "").replace(display_link, "").strip()
     else:
-        call = re.sub(marker, "", call)
-        body = re.sub(marker, "", body)
+        body = re.sub(marker, "", body).strip()
+        call = re.sub(marker, "", call).strip()
 
-    tags_inline = " ".join(fixed_tags)
-    tags_vertical = "\n".join(fixed_tags)
-    layouts = [
-        (body, call + ("\n" + display_link if display_link else ""), tags_inline),
-        (body, call + ((" " + display_link) if display_link else ""), tags_inline),
-        (body, call, display_link, tags_inline),
-        (body, call + ((" " + display_link) if display_link else ""), tags_inline),
-        (body, call + ("\n" + display_link if display_link else ""), tags_vertical),
-    ]
     style_index = random.randrange(5)
-    parts = list(layouts[style_index])
-    caption = "\n\n".join(x for x in parts if x).strip()
 
-    # Fit caption instead of failing a whole account/job. First trim only the bio/body,
-    # then compact paragraph spacing; preserve full URL and all fixed hashtags.
-    if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        fixed = "\n\n".join(x for x in parts[1:] if x)
-        room = max(0, LIMIT - graphemes(fixed) - (2 if fixed and parts[0] else 0))
-        parts[0] = trim_graphemes(parts[0], room)
-        caption = "\n\n".join(x for x in parts if x).strip()
+    def render(desc, cta_text, tags):
+        tag_text = " ".join(tags)
+        if style_index == 0:
+            pieces = [desc, cta_text, display_link, tag_text]
+        elif style_index == 1:
+            pieces = [desc, (cta_text + (" " if cta_text and display_link else "") + display_link).strip(), tag_text]
+        elif style_index == 2:
+            pieces = [desc, display_link, cta_text, tag_text]
+        elif style_index == 3:
+            pieces = [desc, (cta_text + ("\n" if cta_text and display_link else "") + display_link).strip(), tag_text]
+        else:
+            pieces = [desc, cta_text, display_link, "\n".join(tags)]
+        # Single line break between caption sections; no excessive blank lines.
+        return "\n".join(p for p in pieces if p).strip()
+
+    # Always retain the four required tags and the complete link. Optional account
+    # tags are added only if there is room left for a meaningful description.
+    tags = list(fixed_tags)
+    caption = render(body, call, tags)
+    for tag in optional_tags:
+        candidate = render(body, call, tags + [tag])
+        if graphemes(candidate) <= LIMIT and len(candidate.encode("utf-8")) <= 3000:
+            tags.append(tag)
+            caption = candidate
 
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        # Long CTA is the next variable component. Keep link and tags intact;
-        # shorten CTA only as much as required, using a compact one-blank-line layout.
-        tags = tags_vertical if style_index == 4 else tags_inline
-        mandatory = "\n".join(x for x in (display_link, tags) if x)
-        cta_room = max(0, LIMIT - graphemes(mandatory) - (1 if call and mandatory else 0))
-        call = trim_graphemes(call, cta_room)
-        caption = "\n\n".join(x for x in (parts[0], call + ("\n" + display_link if display_link else ""), tags) if x).strip()
+        # CTA is less important than the description, full link, and required tags.
+        call = trim_graphemes(call, max(0, 80))
+        caption = render(body, call, tags)
 
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        # Last-resort compact format: full URL and hashtags remain, body/CTA dropped.
-        caption = "\n".join(x for x in (display_link, tags_inline) if x)
+        # Preserve the start of the actual description and all required tags/link.
+        fixed = render("", call, fixed_tags)
+        room = max(0, LIMIT - graphemes(fixed) - (1 if body and fixed else 0))
+        body = trim_graphemes(body, room)
+        tags = fixed_tags
+        caption = render(body, call, tags)
+
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        raise ValueError("Required link and hashtags alone exceed Bluesky's caption limit.")
+        # Extremely long CTA: remove it before ever dropping the description/link/tags.
+        caption = render(body, "", fixed_tags)
+
+    if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
+        raise ValueError("Description, full link and required hashtags exceed Bluesky's caption limit.")
     log(f"caption layout style: {style_index + 1}/5")
     log("caption preview:", repr(caption[:250]))
     return caption
