@@ -171,20 +171,22 @@ def paste_text_unicode(text):
 
 
 def verify_composer_caption(expected, link_url=""):
-    """Read the Bluesky composer field back and refuse posting if input was clipped or changed."""
-    root_ = dump()
-    nodes = find(root_, r"composerTextInput", fields=("resource-id",))
+    """Read the actual EditText inside the open composer and fail safely on mismatch."""
+    root_ = dump(save="caption_verify")
+    nodes = [n for n in composer_nodes(root_) if "composerTextInput" in (n.get("resource-id") or "")]
     if not nodes:
-        raise RuntimeError("Composer field disappeared before caption verification")
+        shot("caption_verify_missing_field")
+        raise RuntimeError("Composer EditText not found inside composePostView; UI dump saved")
     actual = nodes[0].get("text") or ""
     exact = actual == expected
     expected_link_text = re.sub(r"^https?://", "", link_url, flags=re.I)
     link_ok = not expected_link_text or expected_link_text in actual
     emoji_expected = any(ord(ch) > 0xFFFF for ch in expected)
     emoji_ok = not emoji_expected or any(ord(ch) > 0xFFFF for ch in actual)
-    log(f"composer readback: exact={exact}, full_link={link_ok}, emoji_present={emoji_ok}, chars={len(actual)}")
+    log(f"composer readback: exact={exact}, full_link={link_ok}, emoji_present={emoji_ok}, chars={len(actual)}, field={actual[:60]!r}")
     if not exact or not link_ok or not emoji_ok:
-        raise RuntimeError("Composer text differs from generated caption; refusing to post (possible truncation/input loss)")
+        shot("caption_verify_mismatch")
+        raise RuntimeError("Composer text differs from generated caption; refusing to post (caption_verify.xml and screenshot saved)")
     return actual
 
 
@@ -801,6 +803,9 @@ def post_one(item, idx):
     fname = posixpath.basename(PHONE[kind])
     adb("shell", "am", "force-stop", PKG)
     launch(); time.sleep(6)
+    # Activate Unicode IME before entering the composer; switching keyboards after
+    # tapping the text field can blur it and cause only a tiny prefix to be inserted.
+    ensure_unicode_ime()
 
     fab = wait_for(r"composeFAB|^New post$|^Compose new post$", 45, fields=("content-desc", "resource-id"))
     if not fab:
@@ -814,9 +819,12 @@ def post_one(item, idx):
     snap(f"step_{idx}_1_composer")
     if caption:
         tap(box[0]); time.sleep(1)
-        ensure_unicode_ime()
+        # Make sure the input remains focused and the software keyboard is open.
+        if not keyboard_shown():
+            adb("shell", "input", "tap", str(center(box[0])[0]), str(center(box[0])[1]))
+            time.sleep(1)
         paste_text_unicode(caption)
-        time.sleep(2)
+        time.sleep(3)
         verify_composer_caption(caption, link_url if add_link else "")
     media = wait_for(r"openMediaBtn|^Add media to post$", 15, fields=("resource-id", "content-desc"))
     if not media:
