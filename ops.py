@@ -551,10 +551,13 @@ def description_caption(account):
         caption = re.sub(intro, lambda m: m.group(1) + name + m.group(2), caption)
         cta = re.sub(intro, lambda m: m.group(1) + name + m.group(2), cta)
     if username:
-        caption = re.sub(r"(?<![\w.+-])@[\w.-]+", "@" + username, caption)
-        cta = re.sub(r"(?<![\w.+-])@[\w.-]+", "@" + username, cta)
-        caption = re.sub(r"(?i)\[(?:your\s+)?username\]|\{(?:your\s+)?username\}", "@" + username, caption)
-        cta = re.sub(r"(?i)\[(?:your\s+)?username\]|\{(?:your\s+)?username\}", "@" + username, cta)
+        # Any pasted bare/partial Bluesky handle becomes the exact active @mention.
+        caption = re.sub(r"(?i)@?[a-z0-9][a-z0-9.-]*\.bsky\.social", "@" + username, caption)
+        cta = re.sub(r"(?i)@?[a-z0-9][a-z0-9.-]*\.bsky\.social", "@" + username, cta)
+        caption = re.sub(r"(?<![\\w.+-])@[\\w.-]+", "@" + username, caption)
+        cta = re.sub(r"(?<![\\w.+-])@[\\w.-]+", "@" + username, cta)
+        caption = re.sub(r"(?i)\\[(?:your\\s+)?username\\]|\\{(?:your\\s+)?username\\}", "@" + username, caption)
+        cta = re.sub(r"(?i)\\[(?:your\\s+)?username\\]|\\{(?:your\\s+)?username\\}", "@" + username, cta)
     return {"caption": caption.strip(), "cta": cta.strip()}
 
 def claim(kind):
