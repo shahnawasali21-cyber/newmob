@@ -595,10 +595,10 @@ PHONE = {"video": "/sdcard/Movies/post.mp4", "image": "/sdcard/Pictures/post.jpg
 
 
 def ascii_clean(s):
-    # Keep Unicode (including emoji); decode HTML entities from source/profile text.
-    s = html.unescape((s or "").replace("\r", ""))
-    return re.sub(r"[ \t]+", " ", s).strip()
-
+    # Clean profile/sheet text without leaving HTML entities or escaped newline markers.
+    s = html.unescape((s or "").replace("\\r", "").replace("\\n", " ").replace("\\N", " "))
+    s = re.sub(r"[ \\t]+", " ", s)
+    return re.sub(r" *\\n *", "\\n", s).strip()
 
 def graphemes(s):
     """Approximate Unicode grapheme clusters for Bluesky's visible-character limit."""
@@ -650,39 +650,46 @@ def norm_tags(raw):
 
 
 def build_caption(text, tags_raw, link_url="", cta=""):
-    """Build the requested stable layout: body, CTA, link, then one hashtag per line."""
+    """Randomize five readable caption layouts; use real newlines, never literal \\n text."""
     body, call = ascii_clean(text), ascii_clean(cta)
     full_link = (link_url or "").strip()
     display_link = re.sub(r"^https?://", "", full_link, flags=re.I)
-    # User requested these fixed hashtags and line-by-line layout.
     fixed_tags = ["#amateur", "#finnish", "#redhead", "#smalltits"]
     marker = r"(?i)\\[(?:your\\s+)?link\\]|\\{(?:your\\s+)?link\\}"
 
     if display_link:
         call = re.sub(marker, lambda _: display_link, call)
         body = re.sub(marker, lambda _: display_link, body)
+        body = body.replace(full_link, "").replace(display_link, "").strip()
+        call = call.replace(full_link, "").replace(display_link, "").strip()
     else:
         call = re.sub(marker, "", call)
         body = re.sub(marker, "", body)
 
-    # Keep the configured URL as its own intact line, never duplicated in body/CTA.
-    if display_link:
-        body = body.replace(full_link, "").replace(display_link, "").strip()
-        call = call.replace(full_link, "").replace(display_link, "").strip()
+    tags_inline = " ".join(fixed_tags)
+    tags_vertical = "\\n".join(fixed_tags)
+    # Style examples match the supplied image: blank separation before hashtags,
+    # optional CTA+URL on same line, or CTA and URL on separate lines.
+    styles = [
+        "\\n\\n".join(x for x in (body, call + ("\\n" + display_link if display_link else ""), tags_inline) if x),
+        "\\n\\n".join(x for x in (body, call + ((" " + display_link) if display_link else ""), tags_inline) if x),
+        "\\n\\n".join(x for x in (body, call, display_link, tags_inline) if x),
+        "\\n\\n".join(x for x in (body, call + ((" " + display_link) if display_link else ""), tags_inline) if x),
+        "\\n\\n".join(x for x in (body, call + ("\\n" + display_link if display_link else ""), tags_vertical) if x),
+    ]
+    style_index = random.randrange(len(styles))
+    caption = styles[style_index].strip()
+    log(f"caption layout style: {style_index + 1}/5")
 
-    tags_block = "\\n".join(fixed_tags)
-    parts = [x.strip() for x in (body, call, display_link, tags_block) if x and x.strip()]
-    caption = "\\n".join(parts)
-
-    # URL, CTA and required hashtags are protected; trim only the profile/body text.
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        fixed = "\\n".join(x for x in (call, display_link, tags_block) if x)
-        room = max(0, LIMIT - graphemes(fixed) - (1 if body and fixed else 0))
+        fixed = "\\n\\n".join(x for x in (call + ("\\n" + display_link if display_link else ""),
+                                             tags_vertical if style_index == 4 else tags_inline) if x)
+        room = max(0, LIMIT - graphemes(fixed) - (2 if body and fixed else 0))
         body = trim_graphemes(body, room)
-        caption = "\\n".join(x for x in (body, call, display_link, tags_block) if x and x.strip())
+        caption = styles[style_index].replace(text.strip(), body, 1).strip() if text.strip() else styles[style_index].strip()
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        raise ValueError("Caption exceeds Bluesky's 300-grapheme/3000-byte limit even with body trimmed; shorten CTA or source text.")
-    log("caption layout: body\\nCTA\\nlink\\nhashtags (single line breaks, no blank lines)")
+        raise ValueError("Caption exceeds Bluesky's 300-grapheme/3000-byte limit even after trimming body.")
+    log("caption preview:", repr(caption[:250]))
     return caption
 
 def ffmpeg(args, timeout):
