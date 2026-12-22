@@ -595,12 +595,11 @@ PHONE = {"video": "/sdcard/Movies/post.mp4", "image": "/sdcard/Pictures/post.jpg
 
 
 def ascii_clean(s):
-    """Normalize source/CTA text: real line breaks and literal escaped breaks become spaces."""
+    """Normalize source/CTA text and strip literal escaped newline markers."""
     s = html.unescape(s or "")
-    s = s.replace("\\r", " ").replace("\\n", " ").replace("\\N", " ")
-    s = s.replace("\r", " ").replace("\n", " ").replace("\N", " ")
-    s = s.replace("\r", " ").replace("\n", " ")
-    s = re.sub(r"[\r\t\n]+", " ", s)
+    # Remove backslash+n sequences supplied literally by sheets/AI; then flatten real breaks.
+    s = s.replace(r"\r", " ").replace(r"\n", " ").replace(r"\N", " ")
+    s = s.replace("\r", " ").replace("\n", " ").replace("\t", " ")
     s = re.sub(r"\s+", " ", s)
     return s.strip()
 
