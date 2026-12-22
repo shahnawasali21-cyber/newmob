@@ -678,69 +678,40 @@ def norm_tags(raw):
 
 
 def build_caption(text, tags_raw, link_url="", cta=""):
-    """Build one of five readable layouts without sacrificing the description to optional tags."""
+    """Randomize layout while preserving full description and Credentials hashtags."""
     body, call = ascii_clean(text), ascii_clean(cta)
     full_link = (link_url or "").strip()
     display_link = re.sub(r"^https?://", "", full_link, flags=re.I)
     fixed_tags = ["#amateur", "#finnish", "#redhead", "#smalltits"]
-    optional_tags = [t for t in norm_tags(tags_raw) if t.lower() not in {x.lower() for x in fixed_tags}]
+    all_tags = list(dict((t.lower(), t) for t in fixed_tags + norm_tags(tags_raw)).values())
     marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
-
+    body = re.sub(marker, lambda _: display_link, body) if display_link else re.sub(marker, "", body)
+    call = re.sub(marker, lambda _: display_link, call) if display_link else re.sub(marker, "", call)
     if display_link:
-        body = re.sub(marker, lambda _: display_link, body)
-        call = re.sub(marker, lambda _: display_link, call)
         body = body.replace(full_link, "").replace(display_link, "").strip()
         call = call.replace(full_link, "").replace(display_link, "").strip()
-    else:
-        body = re.sub(marker, "", body).strip()
-        call = re.sub(marker, "", call).strip()
-
     style_index = random.randrange(5)
-
-    def render(desc, cta_text, tags):
-        tag_text = " ".join(tags)
-        if style_index == 0:
-            pieces = [desc, cta_text, display_link, tag_text]
-        elif style_index == 1:
-            pieces = [desc, (cta_text + (" " if cta_text and display_link else "") + display_link).strip(), tag_text]
-        elif style_index == 2:
-            pieces = [desc, display_link, cta_text, tag_text]
-        elif style_index == 3:
-            pieces = [desc, (cta_text + ("\n" if cta_text and display_link else "") + display_link).strip(), tag_text]
-        else:
-            pieces = [desc, cta_text, display_link, "\n".join(tags)]
-        # Single line break between caption sections; no excessive blank lines.
-        return "\n".join(p for p in pieces if p).strip()
-
-    # Always retain the four required tags and the complete link. Optional account
-    # tags are added only if there is room left for a meaningful description.
-    tags = list(fixed_tags)
-    caption = render(body, call, tags)
-    for tag in optional_tags:
-        candidate = render(body, call, tags + [tag])
-        if graphemes(candidate) <= LIMIT and len(candidate.encode("utf-8")) <= 3000:
-            tags.append(tag)
-            caption = candidate
-
+    tags_inline, tags_vertical = " ".join(all_tags), "\n".join(all_tags)
+    def render(desc, cta_text):
+        if style_index == 0: pieces = [desc, cta_text, display_link, tags_inline]
+        elif style_index == 1: pieces = [desc, (cta_text + (" " if cta_text and display_link else "") + display_link).strip(), tags_inline]
+        elif style_index == 2: pieces = [desc, display_link, cta_text, tags_inline]
+        elif style_index == 3: pieces = [desc, (cta_text + ("\n" if cta_text and display_link else "") + display_link).strip(), tags_inline]
+        else: pieces = [desc, cta_text, display_link, tags_vertical]
+        return "\n".join(x for x in pieces if x).strip()
+    caption = render(body, call)
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        # CTA is less important than the description, full link, and required tags.
-        call = trim_graphemes(call, max(0, 80))
-        caption = render(body, call, tags)
-
+        call = trim_graphemes(call, 45)
+        caption = render(body, call)
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        # Preserve the start of the actual description and all required tags/link.
-        fixed = render("", call, fixed_tags)
-        room = max(0, LIMIT - graphemes(fixed) - (1 if body and fixed else 0))
+        mandatory = render("", "")
+        room = max(0, LIMIT - graphemes(mandatory) - (1 if body and mandatory else 0))
         body = trim_graphemes(body, room)
-        tags = fixed_tags
-        caption = render(body, call, tags)
-
+        caption = render(body, call)
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        # Extremely long CTA: remove it before ever dropping the description/link/tags.
-        caption = render(body, "", fixed_tags)
-
+        caption = render(body, "")
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        raise ValueError("Description, full link and required hashtags exceed Bluesky's caption limit.")
+        raise ValueError("Full link and selected hashtags exceed Bluesky caption limit.")
     log(f"caption layout style: {style_index + 1}/5")
     log("caption preview:", repr(caption[:250]))
     return caption
