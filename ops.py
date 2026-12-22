@@ -426,7 +426,8 @@ def load_settings():
     return {"images_percent": _int(raw.get("images_percent"), 30),
             "videos_percent": _int(raw.get("videos_percent"), 70),
             "posts_per_account": _int(raw.get("posts_per_account"), 5),
-            "LINK_PERCENTAGE": min(100, _int(raw.get("link_percentage"), 0)),\n            "AUTO_CAPTIONS_ENABLED": str(raw.get("auto_captions_enabled", "true")).strip().lower() in ("1", "true", "yes", "on")}
+            "LINK_PERCENTAGE": min(100, _int(raw.get("link_percentage"), 0)),
+            "AUTO_CAPTIONS_ENABLED": str(raw.get("auto_captions_enabled", "true")).strip().lower() in ("1", "true", "yes", "on")}
 
 
 def plan_types(n, img_pct, vid_pct):
@@ -467,7 +468,7 @@ def is_open(status):
 
 
 def description_caption(account):
-    """Choose a caption template from the Google Sheet Description tab and personalize it to this account."""
+    """Choose and personalize a template from the Google Sheet Description tab."""
     import gspread
     try:
         ws = retry(book().worksheet, "Description")
@@ -476,7 +477,6 @@ def description_caption(account):
     rows = retry(ws.get_all_values)
     if not rows:
         return ""
-    # Accept either a single-column description list or a header-based sheet.
     headers = [canon(x) for x in rows[0]]
     col = next((headers.index(x) for x in ("description", "caption", "text", "template") if x in headers), 0)
     templates = [r[col].strip() for r in rows[1:] if len(r) > col and r[col].strip()]
@@ -487,10 +487,10 @@ def description_caption(account):
     caption = random.choice(templates)
     username = (account.get("username") or os.environ.get("BSKY_USER", "")).strip().lstrip("@")
     name = pick(account, "name", "display_name", "full_name") or username
-    # Normalize common template identity placeholders and replace embedded handles with this posting account.
-    caption = re.sub(r"(?i)\[(?:your\w+)?name\]|\\{(?:your\w+)?name\\}", name, caption)
-    caption = re.sub(r"(?<![\w.+-])@[\w.-]+", "@" + username, caption) if username else caption
-    caption = re.sub(r"(?i)\[(?:your\w+)?username\]|\\{(?:your\w+)?username\\}", "@" + username, caption)
+    caption = re.sub(r"(?i)\[(?:your\s+)?name\]|\{(?:your\s+)?name\}", name, caption)
+    if username:
+        caption = re.sub(r"(?<![\w.+-])@[\w.-]+", "@" + username, caption)
+        caption = re.sub(r"(?i)\[(?:your\s+)?username\]|\{(?:your\s+)?username\}", "@" + username, caption)
     return caption.strip()
 
 
