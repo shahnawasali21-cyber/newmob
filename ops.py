@@ -379,6 +379,7 @@ def cmd_row(a):
     env_set("BSKY_USER", r["username"])
     # Account-specific bio/profile link from Credentials; no URL needed in PostPlan.
     env_set("BSKY_LINK", pick(r, "bio_link", "profile_link", "website", "link", "url"))
+    env_set("BSKY_HASHTAGS", pick(r, "hashtags", "tags", "tag"))
     env_set("BSKY_PASS", r["password"])
     env_set("CHOICE", dev)
     for k, v in zip(DEVICE_VARS, p):
@@ -423,6 +424,7 @@ DEFAULT_SETTINGS = [
     ["posts_per_account", "5", "Posts per account per run (the workflow input max_videos overrides this when not 0)"],
     ["LINK_PERCENTAGE", "0", "Percentage of posts that include the account link from Credentials (bio_link/profile_link/website/link/url) in their caption (0-100)"],
     ["AUTO_CAPTIONS_ENABLED", "TRUE", "Generate a caption from the Description tab for each image/video post (TRUE/FALSE)"],
+    ["hashtags_source", "credentials", "Hashtags to append: credentials (each account's Credentials.hashtags), postplan (PostPlan.hashtags), both, or none"],
 ]
 
 
@@ -453,7 +455,8 @@ def load_settings():
             "videos_percent": _int(raw.get("videos_percent"), 70),
             "posts_per_account": _int(raw.get("posts_per_account"), 5),
             "LINK_PERCENTAGE": min(100, _int(raw.get("link_percentage"), 0)),
-            "AUTO_CAPTIONS_ENABLED": str(raw.get("auto_captions_enabled", "true")).strip().lower() in ("1", "true", "yes", "on")}
+            "AUTO_CAPTIONS_ENABLED": str(raw.get("auto_captions_enabled", "true")).strip().lower() in ("1", "true", "yes", "on"),
+            "hashtags_source": str(raw.get("hashtags_source", "credentials")).strip().lower() or "credentials"}
 
 
 def plan_types(n, img_pct, vid_pct):
@@ -803,12 +806,25 @@ def claim(kind):
             # Prefer this posting account's Credentials bio link over any PostPlan URL.
             account_link = os.environ.get("BSKY_LINK", "").strip()
             plan_link = _cell(vals, i, col.get("link_url") or col.get("link") or col.get("url"))
-            generated = description_caption(my_row(accounts()[2]) or {}, account_link or plan_link) if load_settings().get("AUTO_CAPTIONS_ENABLED") else {"caption": "", "cta": "", "source": ""}
+            account = my_row(accounts()[2]) or {}
+            cfg = load_settings()
+            generated = description_caption(account, account_link or plan_link) if cfg.get("AUTO_CAPTIONS_ENABLED") else {"caption": "", "cta": "", "source": ""}
             caption = generated.get("caption", "") or _cell(vals, i, col.get("caption"))
             cta = generated.get("cta", "")
+            plan_tags = _cell(vals, i, col.get("hashtags"))
+            account_tags = pick(account, "hashtags", "tags", "tag")
+            tag_source = cfg.get("hashtags_source", "credentials")
+            if tag_source == "postplan":
+                selected_tags = plan_tags
+            elif tag_source == "both":
+                selected_tags = " ".join(x for x in (account_tags, plan_tags) if x)
+            elif tag_source == "none":
+                selected_tags = ""
+            else:
+                selected_tags = account_tags
             item = {"row": row, "kind": kind, "file_name": _cell(vals, i, col["file_name"]),
                     "caption": caption, "cta": cta, "caption_source": generated.get("source", ""),
-                    "hashtags": _cell(vals, i, col.get("hashtags")),
+                    "hashtags": selected_tags, "hashtags_source": tag_source,
                     "link_url": account_link or plan_link,
                     "mega_account": _cell(vals, i, col.get("mega_account") or col.get("mega_remote") or col.get("remote"))}
             if generated.get("caption"):
