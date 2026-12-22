@@ -103,12 +103,17 @@ jobs:
           curl -fsSL https://rclone.org/install.sh | sudo bash > /dev/null
           python3 ops.py fetch
 
-      # Cache only the downloaded Android SDK system image; never cache AVD userdata or account sessions.
-      - name: Cache Android emulator system image (API-specific)
+      # Cache Android SDK binaries and system image only. AVD userdata, app data, and sessions are outside this cache.
+      # actions/cache saves these paths at job end, after the emulator action has installed any missing SDK pieces.
+      - name: Cache Android SDK + emulator image (API-specific)
         uses: actions/cache@v4
         with:
-          path: ${{ env.ANDROID_HOME }}/system-images/android-${{ inputs.api_level }}/google_apis/x86_64
-          key: android-system-image-${{ runner.os }}-${{ inputs.api_level }}-google-apis-x86_64
+          path: |
+            ${{ env.ANDROID_HOME }}/emulator
+            ${{ env.ANDROID_HOME }}/platform-tools
+            ${{ env.ANDROID_HOME }}/platforms/android-${{ inputs.api_level }}
+            ${{ env.ANDROID_HOME }}/system-images/android-${{ inputs.api_level }}/google_apis/x86_64
+          key: android-sdk-emulator-${{ runner.os }}-${{ inputs.api_level }}-google-apis-x86_64-v1
 
       - name: Emulator - install Bluesky, spoof device, log in, save session
         id: emu
