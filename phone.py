@@ -669,8 +669,8 @@ def trim_graphemes(s, max_count):
 def norm_tags(raw):
     """Normalize tags as whole tokens; never truncate a hashtag mid-word."""
     out = []
-    for t in re.split(r"[，,\\s]+", ascii_clean(raw)):
-        t = "#" + re.sub(r"[^\\w]", "", t.lstrip("#"), flags=re.UNICODE)
+    for t in re.split(r"[，,\s]+", ascii_clean(raw)):
+        t = "#" + re.sub(r"[^\w]", "", t.lstrip("#"), flags=re.UNICODE)
         if len(t) > 1 and not t[1:].isdigit() and t.lower() not in [x.lower() for x in out]:
             out.append(t)
     return out
@@ -683,7 +683,7 @@ def build_caption(text, tags_raw, link_url="", cta=""):
     display_link = re.sub(r"^https?://", "", full_link, flags=re.I)
     fixed_tags = ["#amateur", "#finnish", "#redhead", "#smalltits"]
     all_tags = list(dict((t.lower(), t) for t in fixed_tags + norm_tags(tags_raw)).values())
-    marker = r"(?i)\\[(?:your\\s+)?link\\]\\|\\{(?:your\\s+)?link\\}"
+    marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
     body = re.sub(marker, lambda _: display_link, body) if display_link else re.sub(marker, "", body)
     call = re.sub(marker, lambda _: display_link, call) if display_link else re.sub(marker, "", call)
     if display_link:
@@ -693,13 +693,13 @@ def build_caption(text, tags_raw, link_url="", cta=""):
     style_index = random.randrange(5)
 
     def render(desc, cta_text, tags):
-        tags_inline, tags_vertical = " ".join(tags), "\\n".join(tags)
+        tags_inline, tags_vertical = " ".join(tags), "\n".join(tags)
         if style_index == 0: pieces = [desc, cta_text, display_link, tags_inline]
         elif style_index == 1: pieces = [desc, (cta_text + (" " if cta_text and display_link else "") + display_link).strip(), tags_inline]
         elif style_index == 2: pieces = [desc, display_link, cta_text, tags_inline]
-        elif style_index == 3: pieces = [desc, (cta_text + ("\\n" if cta_text and display_link else "") + display_link).strip(), tags_inline]
+        elif style_index == 3: pieces = [desc, (cta_text + ("\n" if cta_text and display_link else "") + display_link).strip(), tags_inline]
         else: pieces = [desc, cta_text, display_link, tags_vertical]
-        return "\\n".join(x for x in pieces if x).strip()
+        return "\n".join(x for x in pieces if x).strip()
 
     def fits(value):
         return graphemes(value) <= LIMIT and len(value.encode("utf-8")) <= 3000
