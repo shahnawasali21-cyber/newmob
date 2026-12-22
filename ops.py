@@ -468,31 +468,57 @@ def is_open(status):
 
 
 def description_caption(account):
-    """Choose and personalize a template from the Google Sheet Description tab."""
+    """Use the Flask Caption Studio's extractive Description + CTA rules."""
     import gspread
     try:
         ws = retry(book().worksheet, "Description")
     except gspread.WorksheetNotFound:
-        return ""
+        return {"caption": "", "cta": ""}
     rows = retry(ws.get_all_values)
     if not rows:
-        return ""
+        return {"caption": "", "cta": ""}
     headers = [canon(x) for x in rows[0]]
     col = next((headers.index(x) for x in ("description", "caption", "text", "template") if x in headers), 0)
-    templates = [r[col].strip() for r in rows[1:] if len(r) > col and r[col].strip()]
-    if not templates:
-        templates = [r[0].strip() for r in rows if r and r[0].strip()]
-    if not templates:
-        return ""
-    caption = random.choice(templates)
+
+    # Each cell may contain multiple lines. CTA-only lines are attached to the
+    # description above, just like the user's first Flask app.
+    entries = []
+    marker = re.compile(r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}")
+    for row in rows[1:]:
+        if len(row) <= col or not row[col].strip():
+            continue
+        for line in row[col].splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            sentences = [x.strip() for x in re.split(r"(?<=[.!?])\s+", line) if x.strip()]
+            body, ctas = [], []
+            for sentence in sentences:
+                is_cta = bool(marker.search(sentence)) or sentence.rstrip().endswith(":")
+                (ctas if is_cta else body).append(sentence)
+            if body:
+                entries.append({"caption": " ".join(body), "ctas": ctas})
+            elif ctas and entries:
+                entries[-1]["ctas"].extend(ctas)
+            elif ctas:
+                entries.append({"caption": "", "ctas": ctas})
+    entries = [e for e in entries if e["caption"] or e["ctas"]]
+    if not entries:
+        return {"caption": "", "cta": ""}
+
+    entry = random.choice(entries)
+    caption = entry["caption"]
+    cta = random.choice(entry["ctas"]) if entry["ctas"] else ""
     username = (account.get("username") or os.environ.get("BSKY_USER", "")).strip().lstrip("@")
     name = pick(account, "name", "display_name", "full_name") or username
     caption = re.sub(r"(?i)\[(?:your\s+)?name\]|\{(?:your\s+)?name\}", name, caption)
+    cta = re.sub(r"(?i)\[(?:your\s+)?name\]|\{(?:your\s+)?name\}", name, cta)
     if username:
         caption = re.sub(r"(?<![\w.+-])@[\w.-]+", "@" + username, caption)
+        cta = re.sub(r"(?<![\w.+-])@[\w.-]+", "@" + username, cta)
         caption = re.sub(r"(?i)\[(?:your\s+)?username\]|\{(?:your\s+)?username\}", "@" + username, caption)
-    return caption.strip()
-
+        cta = re.sub(r"(?i)\[(?:your\s+)?username\]|\{(?:your\s+)?username\}", "@" + username, cta)
+    return {"caption": caption.strip(), "cta": cta.strip()}
 
 def claim(kind):
     """Write 'claimed|user|token' into Status of one open row of this kind and read it back, so parallel jobs
@@ -512,9 +538,15 @@ def claim(kind):
         retry(ws.update_cell, row, col["status"], mark)
         time.sleep(3 + random.random() * 2)
         if (retry(ws.cell, row, col["status"]).value or "").strip() == mark:
+            generated = description_caption(my_row(accounts()[2]) or {}) if load_settings().get("AUTO_CAPTIONS_ENABLED") else {"caption": "", "cta": ""}
+            caption = generated.get("caption", "") or _cell(vals, i, col.get("caption"))
+            cta = generated.get("cta", "")
+            # Prefer this posting account's Credentials bio link over any PostPlan URL.
+            account_link = os.environ.get("BSKY_LINK", "").strip()
+            plan_link = _cell(vals, i, col.get("link_url") or col.get("link") or col.get("url"))
             return {"row": row, "kind": kind, "file_name": _cell(vals, i, col["file_name"]),
-                    "caption": (description_caption(my_row(accounts()[2]) or {}) if load_settings().get("AUTO_CAPTIONS_ENABLED") else "") or _cell(vals, i, col.get("caption")), "hashtags": _cell(vals, i, col.get("hashtags")),
-                    "link_url": _cell(vals, i, col.get("link_url") or col.get("link") or col.get("url")) or os.environ.get("BSKY_LINK", "").strip(),
+                    "caption": caption, "cta": cta, "hashtags": _cell(vals, i, col.get("hashtags")),
+                    "link_url": account_link or plan_link,
                     "mega_account": _cell(vals, i, col.get("mega_account") or col.get("mega_remote") or col.get("remote"))}
     return None
 
