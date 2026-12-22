@@ -595,10 +595,9 @@ PHONE = {"video": "/sdcard/Movies/post.mp4", "image": "/sdcard/Pictures/post.jpg
 
 
 def ascii_clean(s):
-    # Clean profile/sheet text without leaving HTML entities or escaped newline markers.
+    # Decode HTML and turn escaped newline sequences in source text into spaces.
     s = html.unescape((s or "").replace("\\r", "").replace("\\n", " ").replace("\\N", " "))
-    s = re.sub(r"[ \\t]+", " ", s)
-    return re.sub(r" *\\n *", "\\n", s).strip()
+    return re.sub(r"\\s+", " ", s).strip()
 
 def graphemes(s):
     """Approximate Unicode grapheme clusters for Bluesky's visible-character limit."""
@@ -650,7 +649,7 @@ def norm_tags(raw):
 
 
 def build_caption(text, tags_raw, link_url="", cta=""):
-    """Randomize five readable caption layouts; use real newlines, never literal \\n text."""
+    """Randomize five readable layouts using actual newline characters."""
     body, call = ascii_clean(text), ascii_clean(cta)
     full_link = (link_url or "").strip()
     display_link = re.sub(r"^https?://", "", full_link, flags=re.I)
@@ -668,25 +667,31 @@ def build_caption(text, tags_raw, link_url="", cta=""):
 
     tags_inline = " ".join(fixed_tags)
     tags_vertical = "\\n".join(fixed_tags)
-    # Style examples match the supplied image: blank separation before hashtags,
-    # optional CTA+URL on same line, or CTA and URL on separate lines.
+    cta_link_separate = call + ("\\n" + display_link if display_link else "")
+    cta_link_inline = call + ((" " + display_link) if display_link else "")
     styles = [
-        "\\n\\n".join(x for x in (body, call + ("\\n" + display_link if display_link else ""), tags_inline) if x),
-        "\\n\\n".join(x for x in (body, call + ((" " + display_link) if display_link else ""), tags_inline) if x),
+        "\\n\\n".join(x for x in (body, cta_link_separate, tags_inline) if x),
+        "\\n\\n".join(x for x in (body, cta_link_inline, tags_inline) if x),
         "\\n\\n".join(x for x in (body, call, display_link, tags_inline) if x),
-        "\\n\\n".join(x for x in (body, call + ((" " + display_link) if display_link else ""), tags_inline) if x),
-        "\\n\\n".join(x for x in (body, call + ("\\n" + display_link if display_link else ""), tags_vertical) if x),
+        "\\n\\n".join(x for x in (body, cta_link_inline, tags_inline) if x),
+        "\\n\\n".join(x for x in (body, cta_link_separate, tags_vertical) if x),
     ]
     style_index = random.randrange(len(styles))
     caption = styles[style_index].strip()
     log(f"caption layout style: {style_index + 1}/5")
 
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        fixed = "\\n\\n".join(x for x in (call + ("\\n" + display_link if display_link else ""),
-                                             tags_vertical if style_index == 4 else tags_inline) if x)
+        fixed = "\\n\\n".join(x for x in (cta_link_separate, tags_vertical if style_index == 4 else tags_inline) if x)
         room = max(0, LIMIT - graphemes(fixed) - (2 if body and fixed else 0))
         body = trim_graphemes(body, room)
-        caption = styles[style_index].replace(text.strip(), body, 1).strip() if text.strip() else styles[style_index].strip()
+        styles = [
+            "\\n\\n".join(x for x in (body, cta_link_separate, tags_inline) if x),
+            "\\n\\n".join(x for x in (body, cta_link_inline, tags_inline) if x),
+            "\\n\\n".join(x for x in (body, call, display_link, tags_inline) if x),
+            "\\n\\n".join(x for x in (body, cta_link_inline, tags_inline) if x),
+            "\\n\\n".join(x for x in (body, cta_link_separate, tags_vertical) if x),
+        ]
+        caption = styles[style_index].strip()
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
         raise ValueError("Caption exceeds Bluesky's 300-grapheme/3000-byte limit even after trimming body.")
     log("caption preview:", repr(caption[:250]))
