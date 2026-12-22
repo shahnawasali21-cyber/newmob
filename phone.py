@@ -8,7 +8,7 @@
 Env (set by `ops.py row`): BSKY_USER, BSKY_PASS, DEVICE_*, SCREEN_*.  Also: POST_VIDEOS, MAX_VIDEOS, SAVE_SESSION.
 Never prints the password.
 """
-import glob, hashlib, json, os, posixpath, random, re, shutil, subprocess, sys, time
+import base64, glob, hashlib, html, json, os, posixpath, random, re, shutil, subprocess, sys, time
 import xml.etree.ElementTree as ET
 
 import ops
@@ -146,16 +146,45 @@ def tap(n):
     adb("shell", "input", "tap", str(x), str(y))
 
 
-SPECIAL = set("\\'\"`$&|;<>()*?~!#{}[]^%")
+def ensure_unicode_ime():
+    apk = os.path.join(os.getcwd(), "ADBKeyboard.apk")
+    if not os.path.isfile(apk):
+        raise RuntimeError("Unicode-safe ADBKeyboard.apk missing; workflow must download it before emulator launch")
+    rc, out, err = adb_rc("install", "-r", apk, timeout=120)
+    if rc != 0:
+        raise RuntimeError("Could not install Unicode ADB keyboard: " + (err or out)[-300:])
+    for args in (("shell", "ime", "enable", "com.android.adbkeyboard/.AdbIME"),
+                 ("shell", "ime", "set", "com.android.adbkeyboard/.AdbIME")):
+        rc, out, err = adb_rc(*args, timeout=30)
+        if rc != 0:
+            raise RuntimeError("Could not activate Unicode ADB keyboard: " + (err or out)[-300:])
+    log("Unicode-safe ADBKeyboard installed and active")
 
 
-def type_text(text, chunk=20):
-    for li, line in enumerate(text.split("\n")):
-        if li:
-            adb("shell", "input", "keyevent", "66")
-        for i in range(0, len(line), chunk):
-            part = "".join("\\" + c if c in SPECIAL else c for c in line[i:i + chunk]).replace(" ", "%s")
-            adb("shell", "input", "text", part)
+def paste_text_unicode(text):
+    """Inject full UTF-8 caption with the keyboard's base64 broadcast, not adb input text."""
+    encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    rc, out, err = adb_rc("shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", encoded, timeout=60)
+    if rc != 0 or "Broadcast completed" not in out:
+        raise RuntimeError("Unicode caption paste failed: " + (err or out)[-300:])
+    log(f"Unicode caption paste sent ({len(text)} chars, {len(text.encode('utf-8'))} UTF-8 bytes)")
+
+
+def verify_composer_caption(expected, link_url=""):
+    """Read the Bluesky composer field back and refuse posting if input was clipped or changed."""
+    root_ = dump()
+    nodes = find(root_, r"composerTextInput", fields=("resource-id",))
+    if not nodes:
+        raise RuntimeError("Composer field disappeared before caption verification")
+    actual = nodes[0].get("text") or ""
+    exact = actual == expected
+    link_ok = not link_url or link_url in actual
+    emoji_expected = any(ord(ch) > 0xFFFF for ch in expected)
+    emoji_ok = not emoji_expected or any(ord(ch) > 0xFFFF for ch in actual)
+    log(f"composer readback: exact={exact}, full_link={link_ok}, emoji_present={emoji_ok}, chars={len(actual)}")
+    if not exact or not link_ok or not emoji_ok:
+        raise RuntimeError("Composer text differs from generated caption; refusing to post (possible truncation/input loss)")
+    return actual
 
 
 def tap_xy(x, y):
@@ -563,8 +592,8 @@ PHONE = {"video": "/sdcard/Movies/post.mp4", "image": "/sdcard/Pictures/post.jpg
 
 
 def ascii_clean(s):
-    # Keep Unicode (including accented names and emoji); normalize whitespace only.
-    s = (s or "").replace("\r", "")
+    # Keep Unicode (including emoji); decode HTML entities from source/profile text.
+    s = html.unescape((s or "").replace("\r", ""))
     return re.sub(r"[ \t]+", " ", s).strip()
 
 
@@ -780,8 +809,10 @@ def post_one(item, idx):
     snap(f"step_{idx}_1_composer")
     if caption:
         tap(box[0]); time.sleep(1)
-        type_text(caption, 30)
-        time.sleep(1)
+        ensure_unicode_ime()
+        paste_text_unicode(caption)
+        time.sleep(2)
+        verify_composer_caption(caption, link_url if add_link else "")
     media = wait_for(r"openMediaBtn|^Add media to post$", 15, fields=("resource-id", "content-desc"))
     if not media:
         list_buttons(snap(f"fail_{idx}_toolbar"))
