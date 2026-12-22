@@ -662,8 +662,12 @@ def build_caption(text, tags_raw, link_url="", cta=""):
         call = re.sub(marker, "", call)
         body = re.sub(marker, "", body)
 
-    # Don't duplicate a link already included in caption or CTA.
-    link_line = display_link if display_link and display_link not in call and display_link not in body else ""
+    # Pull the configured URL out of source/CTA text so it is a protected standalone component.
+    # It must never be treated as part of the body that can be clipped to fit the 300-grapheme cap.
+    if display_link:
+        body = body.replace(full_link, "").replace(display_link, "").strip()
+        call = call.replace(full_link, "").replace(display_link, "").strip()
+    link_line = display_link
     tags_line = " ".join(fixed_tags)
     cta_link = call + (" " + link_line if link_line else "")
     pieces = [x for x in (body, call, link_line, tags_line) if x and x.strip()]
