@@ -576,35 +576,52 @@ def norm_tags(raw):
     return out
 
 
-def build_caption(text, tags_raw, link_url=""):
-    d, tags = ascii_clean(text).replace("\n", " "), norm_tags(tags_raw)
+def build_caption(text, tags_raw, link_url="", cta=""):
+    """Randomly format description + 1/2 hashtags + extracted CTA + this account's link."""
+    body = ascii_clean(text)
+    call = ascii_clean(cta)
     link = (link_url or "").strip()
+    all_tags = norm_tags(tags_raw)
+    tags = random.sample(all_tags, min(random.choice((1, 2)), len(all_tags))) if all_tags else []
     marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
-    if link:
-        d = re.sub(marker, lambda _: link, d)
-    else:
-        d = re.sub(marker, "", d)
-    # A template may already include the account URL in its CTA; don't append it twice.
-    append_link = bool(link) and link not in d
-    join = lambda body, hashtags: "\n\n".join(x for x in (body, " ".join(hashtags), link if append_link else "") if x)
-    c = join(d, tags)
-    if len(c) <= LIMIT:
-        return c
-    suffix = join("", tags)
-    room = LIMIT - len(suffix) - (2 if suffix and d else 0) - (len(link) + 2 if append_link else 0)
-    if room > 20:
-        d = d[:room - 3].rstrip() + "..."
-        c = join(d, tags)
-    else:
-        d = ""
-        c = join(d, tags)
-    while len(c) > LIMIT and tags:
-        tags.pop()
-        c = join(d, tags)
-    if len(c) > LIMIT:
-        c = link[:LIMIT] if append_link else c[:LIMIT]
-    return c
 
+    # Insert the selected posting account's profile link only when LINK_PERCENTAGE
+    # chose to include it. Otherwise strip placeholders so no wrong/old URL leaks.
+    if link:
+        call = re.sub(marker, lambda _: link, call)
+        body = re.sub(marker, lambda _: link, body)
+    else:
+        call = re.sub(marker, "", call)
+        body = re.sub(marker, "", body)
+
+    # If CTA text itself already contains the chosen link, do not duplicate it.
+    include_link_line = bool(link) and link not in call and link not in body
+    link_line = link if include_link_line else ""
+    tag_line = " ".join(tags)
+
+    styles = []
+    if tag_line and call:
+        styles.append("\n".join(x for x in (body, tag_line, call, link_line) if x))
+        styles.append("\n\n".join(x for x in (body, call) if x) + (("\n" + link_line) if link_line else ""))
+        styles.append("\n".join(x for x in (body, tag_line) if x) + "\n\n" + call + (("\n" + link_line) if link_line else ""))
+    elif call:
+        styles.append("\n\n".join(x for x in (body, call) if x) + (("\n" + link_line) if link_line else ""))
+        styles.append("\n".join(x for x in (body, call, link_line) if x))
+    else:
+        styles.append("\n".join(x for x in (body, tag_line, link_line) if x))
+        styles.append("\n\n".join(x for x in (body, tag_line, link_line) if x))
+
+    caption = random.choice(styles) if styles else ""
+    if len(caption) <= LIMIT:
+        return caption
+    # Trim body first; keep CTA/link/hashtags intact as far as possible.
+    suffix = "\n".join(x for x in (tag_line, call, link_line) if x)
+    room = max(0, LIMIT - len(suffix) - (2 if body and suffix else 0))
+    body = body[:max(0, room - 3)].rstrip() + ("..." if room >= 3 and len(body) > room else "")
+    caption = random.choice(styles) if styles else body
+    if len(caption) > LIMIT:
+        caption = caption[:LIMIT]
+    return caption
 
 def ffmpeg(args, timeout):
     return subprocess.run(["ffmpeg", "-y", *args], capture_output=True, timeout=timeout)
@@ -703,7 +720,7 @@ def post_one(item, idx):
     cfg = ops.load_settings()
     link_url = item.get("link_url", "").strip()
     add_link = bool(link_url) and random.random() < cfg["LINK_PERCENTAGE"] / 100.0
-    caption = build_caption(item["caption"], item["hashtags"], link_url if add_link else "")
+    caption = build_caption(item["caption"], item.get("hashtags", ""), link_url if add_link else "", item.get("cta", ""))
     log("Credentials/profile link included" if add_link else "Credentials/profile link omitted", f"(LINK_PERCENTAGE={cfg['LINK_PERCENTAGE']}%)")
     log("caption:", repr(caption[:120]))
     src = ops.post_download(item)
