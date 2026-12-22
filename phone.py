@@ -635,21 +635,21 @@ def build_caption(text, tags_raw, link_url="", cta=""):
     tags_line = " ".join(fixed_tags)
     styles = [
         [body, call, link_line, tags_line],
-        [body, "\\n".join(x for x in (call, link_line) if x), tags_line],
+        [body, "\n".join(x for x in (call, link_line) if x), tags_line],
         [body, call, link_line, tags_line],
         [body, call + (" " + link_line if link_line else ""), tags_line],
-        [body, call, link_line, "\\n".join(fixed_tags)],
+        [body, call, link_line, "\n".join(fixed_tags)],
     ]
     style_index = random.randrange(len(styles))
-    caption = "\\n".join(x.strip() for x in styles[style_index] if x and x.strip())
+    caption = "\n".join(x.strip() for x in styles[style_index] if x and x.strip())
     log(f"caption layout style: {style_index + 1}/5")
 
     # Keep within Bluesky's limit; preserve CTA/link/tags as much as possible.
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        suffix = "\\n".join(x for x in (call, link_line, tags_line) if x)
+        suffix = "\n".join(x for x in (call, link_line, tags_line) if x)
         room = max(0, LIMIT - graphemes(suffix) - (1 if body and suffix else 0))
         body = trim_graphemes(body, room)
-        caption = "\\n".join(x for x in (body, call, link_line, tags_line) if x and x.strip())
+        caption = "\n".join(x for x in (body, call, link_line, tags_line) if x and x.strip())
         if graphemes(caption) > LIMIT:
             caption = trim_graphemes(caption, LIMIT)
     return caption
