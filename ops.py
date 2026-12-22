@@ -488,9 +488,9 @@ def description_caption(account):
     username = (account.get("username") or os.environ.get("BSKY_USER", "")).strip().lstrip("@")
     name = pick(account, "name", "display_name", "full_name") or username
     # Normalize common template identity placeholders and replace embedded handles with this posting account.
-    caption = re.sub(r"(?i)\\[(?:your\\s+)?name\\]|\\{(?:your\\s+)?name\\}", name, caption)
-    caption = re.sub(r"(?<![\\w.+-])@[\\w.-]+", "@" + username, caption) if username else caption
-    caption = re.sub(r"(?i)\\[(?:your\\s+)?username\\]|\\{(?:your\\s+)?username\\}", "@" + username, caption)
+    caption = re.sub(r"(?i)\[(?:your\w+)?name\]|\\{(?:your\w+)?name\\}", name, caption)
+    caption = re.sub(r"(?<![\w.+-])@[\w.-]+", "@" + username, caption) if username else caption
+    caption = re.sub(r"(?i)\[(?:your\w+)?username\]|\\{(?:your\w+)?username\\}", "@" + username, caption)
     return caption.strip()
 
 
