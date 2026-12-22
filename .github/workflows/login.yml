@@ -103,6 +103,7 @@ jobs:
           curl -fsSL https://rclone.org/install.sh | sudo bash > /dev/null
           python3 ops.py fetch
 
+      # Cache only the downloaded Android SDK system image; never cache AVD userdata or account sessions.
       - name: Cache Android emulator system image (API-specific)
         uses: actions/cache@v4
         with:
@@ -123,7 +124,7 @@ jobs:
           disk-size: 8G
           emulator-boot-timeout: 600
           pre-emulator-launch-script: python3 ops.py patch-avd
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot-save -writable-system
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot-save -wipe-data -writable-system
           disable-animations: true
           script: python3 phone.py login
 
