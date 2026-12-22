@@ -619,7 +619,23 @@ def _caption_history(ws=None):
     return history, captions
 
 
-def description_caption(account):
+def _caption_mark_links(text, enabled=True):
+    """Flask Caption Studio behavior: replace pasted URLs/domains with the workflow link marker."""
+    if not enabled:
+        return text
+    pattern = r"(?<![@\\w.-])(https?://|www\\.)?((?:[\\w-]+\\.)+[A-Za-z]{2,})(?::\\d+)?(?:[/?#]\\S*)?"
+
+    def swap(match):
+        value = match.group().rstrip(".,!?;:)")
+        tail = match.group()[len(value):]
+        # Avoid turning a sentence boundary like 'home.Best' into a URL.
+        if not match.group(1) and not (value.rsplit(".", 1)[-1].islower() or value.rsplit(".", 1)[-1].isupper()):
+            return match.group()
+        return "[link]" + tail
+    return re.sub(pattern, swap, text)
+
+
+def description_caption(account, url_override=""):
     """Port of the Flask Caption Studio's extractive descriptions + CTA rules, without paid AI."""
     import gspread
     try:
@@ -637,7 +653,8 @@ def description_caption(account):
             continue
         # Flask accepts tab-separated per-description URL overrides too.
         for line in row[col].splitlines():
-            line = line.strip()
+            line = _caption_clean(line)
+            line = _caption_mark_links(line, bool(url_override or os.environ.get("BSKY_LINK", "")))
             if not line:
                 continue
             body, ctas = [], []
@@ -657,7 +674,7 @@ def description_caption(account):
     username = (os.environ.get("BSKY_USER", "") or account.get("username") or "").strip().lstrip("@")
     name = pick(account, "full_name", "fullname", "display_name", "displayname", "name") or username
     name = name.strip().strip('"').strip("'")
-    url = os.environ.get("BSKY_LINK", "").strip()
+    url = (url_override or os.environ.get("BSKY_LINK", "")).strip()
     if url and not re.match(r"^https?://", url, re.I):
         url = "https://" + url
 
@@ -735,12 +752,12 @@ def claim(kind):
         retry(ws.update_cell, row, col["status"], mark)
         time.sleep(3 + random.random() * 2)
         if (retry(ws.cell, row, col["status"]).value or "").strip() == mark:
-            generated = description_caption(my_row(accounts()[2]) or {}) if load_settings().get("AUTO_CAPTIONS_ENABLED") else {"caption": "", "cta": ""}
-            caption = generated.get("caption", "") or _cell(vals, i, col.get("caption"))
-            cta = generated.get("cta", "")
             # Prefer this posting account's Credentials bio link over any PostPlan URL.
             account_link = os.environ.get("BSKY_LINK", "").strip()
             plan_link = _cell(vals, i, col.get("link_url") or col.get("link") or col.get("url"))
+            generated = description_caption(my_row(accounts()[2]) or {}, account_link or plan_link) if load_settings().get("AUTO_CAPTIONS_ENABLED") else {"caption": "", "cta": "", "source": ""}
+            caption = generated.get("caption", "") or _cell(vals, i, col.get("caption"))
+            cta = generated.get("cta", "")
             item = {"row": row, "kind": kind, "file_name": _cell(vals, i, col["file_name"]),
                     "caption": caption, "cta": cta, "caption_source": generated.get("source", ""),
                     "hashtags": _cell(vals, i, col.get("hashtags")),
