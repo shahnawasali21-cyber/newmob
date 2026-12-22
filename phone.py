@@ -730,10 +730,14 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
         call = ""
         caption = render(body, call, all_tags)
     if not fits(caption):
-        mandatory = render("", "", all_tags)
-        room = max(0, LIMIT - graphemes(mandatory) - (1 if body and mandatory else 0))
-        body = trim_words(body, room)
-        caption = render(body, "", all_tags)
+        # Remove trailing complete words until both grapheme and UTF-8 byte limits fit.
+        # This avoids dangling letters and also handles emoji/multibyte text correctly.
+        while body and not fits(caption):
+            body = re.sub(r"\\s+\\S+$", "", body).rstrip()
+            if not body and not fits(caption):
+                caption = render("", "", all_tags)
+                break
+            caption = render(body, "", all_tags)
     if not fits(caption):
         while all_tags and not fits(caption):
             all_tags.pop()
