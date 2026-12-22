@@ -103,21 +103,6 @@ jobs:
         continue-on-error: true
         run: python3 ops.py plan
 
-      - name: Preinstall Android system image (retry transient SDK download failures)
-        env:
-          API_LEVEL: ${{ inputs.api_level }}
-        run: |
-          for attempt in 1 2 3; do
-            echo "Installing Android API $API_LEVEL system image (attempt $attempt/3)"
-            if yes | sdkmanager --install "system-images;android-$API_LEVEL;google_apis;x86_64" --channel=0; then
-              exit 0
-            fi
-            rm -rf "$ANDROID_HOME/system-images/android-$API_LEVEL/google_apis/x86_64"
-            sleep 12
-          done
-          echo "System image install failed after 3 attempts" >&2
-          exit 1
-
       - name: Emulator - install, spoof, restore session, post, save session back
         id: emu
         if: steps.fetch.outputs.exists == 'true'
