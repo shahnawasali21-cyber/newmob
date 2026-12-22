@@ -182,13 +182,22 @@ def choose_media_remote(item):
     if explicit:
         if explicit not in pool:
             die(f"PostPlan mega_account '{explicit}' is not in media remotes {pool}")
-        chosen = explicit
+        candidates = [explicit]
     else:
-        name = (item.get("file_name") or "").strip()
-        chosen = pool[sum(name.encode("utf-8")) % len(pool)]
-    item["mega_remote"] = chosen
-    log(f"media file '{item.get('file_name')}' uses remote '{chosen}'")
-    return chosen
+        # Auto mode: search every configured media Mega, mega2 onward, until
+        # the file exists. This supports files distributed across mega2..megaN.
+        candidates = pool
+    name = (item.get("file_name") or "").strip()
+    for chosen in candidates:
+        try:
+            path = mega_find(f"{POST_DIR}/{name}", root=POST_DIR, remote_name=chosen)
+            item["mega_remote"] = chosen
+            item["mega_path"] = path
+            log(f"media file '{name}' found on '{chosen}' at '{path}'")
+            return chosen
+        except RuntimeError as e:
+            log(f"file not on '{chosen}': {str(e)[:220]}")
+    die(f"media '{name}' not found in configured remotes {candidates}. Add the remote's [megaN] config to RCLONE_CONF or specify mega_account in PostPlan.")
 
 
 TRANSIENT = re.compile(r"previous auth keys failed|unexpected end of JSON|too many requests|EAGAIN|temporarily|"
@@ -571,11 +580,7 @@ def post_download(item):
         os.remove(old)
     name = item["file_name"].strip().strip("/")
     media_remote = choose_media_remote(item)
-    try:
-        src = mega_find(f"{POST_DIR}/{name}", root=POST_DIR, remote_name=media_remote)
-    except RuntimeError:
-        src = mega_find(posixpath.basename(name), remote_name=media_remote)
-    item["mega_path"] = src
+    src = item.get("mega_path") or mega_find(f"{POST_DIR}/{name}", root=POST_DIR, remote_name=media_remote)
     return mega_get(src, os.path.join("media", "src_" + posixpath.basename(name)), media_remote)
 
 
