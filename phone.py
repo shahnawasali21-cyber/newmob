@@ -667,52 +667,71 @@ def trim_graphemes(s, max_count):
 
 
 def norm_tags(raw):
+    """Normalize tags as whole tokens; never truncate a hashtag mid-word."""
     out = []
-    for t in re.split(r"[,\s]+", ascii_clean(raw)):
-        t = "#" + re.sub(r"[^\w]", "", t.lstrip("#"), flags=re.UNICODE)
+    for t in re.split(r"[，,\\s]+", ascii_clean(raw)):
+        t = "#" + re.sub(r"[^\\w]", "", t.lstrip("#"), flags=re.UNICODE)
         if len(t) > 1 and not t[1:].isdigit() and t.lower() not in [x.lower() for x in out]:
-            t = trim_graphemes(t, 64)
-            if t.lower() not in [x.lower() for x in out]:
-                out.append(t)
+            out.append(t)
     return out
 
 
 def build_caption(text, tags_raw, link_url="", cta=""):
-    """Randomize layout while preserving full description and Credentials hashtags."""
+    """Keep the description and full link; drop excess hashtags from the end as whole tags."""
     body, call = ascii_clean(text), ascii_clean(cta)
     full_link = (link_url or "").strip()
     display_link = re.sub(r"^https?://", "", full_link, flags=re.I)
     fixed_tags = ["#amateur", "#finnish", "#redhead", "#smalltits"]
     all_tags = list(dict((t.lower(), t) for t in fixed_tags + norm_tags(tags_raw)).values())
-    marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
+    marker = r"(?i)\\[(?:your\\s+)?link\\]\\|\\{(?:your\\s+)?link\\}"
     body = re.sub(marker, lambda _: display_link, body) if display_link else re.sub(marker, "", body)
     call = re.sub(marker, lambda _: display_link, call) if display_link else re.sub(marker, "", call)
     if display_link:
         body = body.replace(full_link, "").replace(display_link, "").strip()
         call = call.replace(full_link, "").replace(display_link, "").strip()
+
     style_index = random.randrange(5)
-    tags_inline, tags_vertical = " ".join(all_tags), "\n".join(all_tags)
-    def render(desc, cta_text):
+
+    def render(desc, cta_text, tags):
+        tags_inline, tags_vertical = " ".join(tags), "\\n".join(tags)
         if style_index == 0: pieces = [desc, cta_text, display_link, tags_inline]
         elif style_index == 1: pieces = [desc, (cta_text + (" " if cta_text and display_link else "") + display_link).strip(), tags_inline]
         elif style_index == 2: pieces = [desc, display_link, cta_text, tags_inline]
-        elif style_index == 3: pieces = [desc, (cta_text + ("\n" if cta_text and display_link else "") + display_link).strip(), tags_inline]
+        elif style_index == 3: pieces = [desc, (cta_text + ("\\n" if cta_text and display_link else "") + display_link).strip(), tags_inline]
         else: pieces = [desc, cta_text, display_link, tags_vertical]
-        return "\n".join(x for x in pieces if x).strip()
-    caption = render(body, call)
-    if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        call = trim_graphemes(call, 45)
-        caption = render(body, call)
-    if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        mandatory = render("", "")
+        return "\\n".join(x for x in pieces if x).strip()
+
+    def fits(value):
+        return graphemes(value) <= LIMIT and len(value.encode("utf-8")) <= 3000
+
+    # Remove the final hashtag one at a time. Each retained hashtag stays complete.
+    caption = render(body, call, all_tags)
+    while all_tags and not fits(caption):
+        all_tags.pop()
+        caption = render(body, call, all_tags)
+
+    # Only shorten CTA/description if the text itself still exceeds the platform limit.
+    if not fits(caption) and call:
+        call = trim_graphemes(call, min(45, graphemes(call)))
+        caption = render(body, call, all_tags)
+    if not fits(caption) and call:
+        call = ""
+        caption = render(body, call, all_tags)
+    if not fits(caption):
+        # Keep the complete URL and whole selected tags; reduce description only as a last resort.
+        mandatory = render("", "", all_tags)
         room = max(0, LIMIT - graphemes(mandatory) - (1 if body and mandatory else 0))
         body = trim_graphemes(body, room)
-        caption = render(body, call)
-    if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        caption = render(body, "")
-    if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        raise ValueError("Full link and selected hashtags exceed Bluesky caption limit.")
+        caption = render(body, "", all_tags)
+    if not fits(caption):
+        # A very long single tag can never fit; drop whole tags until it does.
+        while all_tags and not fits(caption):
+            all_tags.pop()
+            caption = render(body, "", all_tags)
+    if not fits(caption):
+        raise ValueError("Full link and caption text exceed Bluesky caption limit.")
     log(f"caption layout style: {style_index + 1}/5")
+    log(f"hashtags retained: {len(all_tags)} (dropped excess tags whole; none cut)")
     log("caption preview:", repr(caption[:250]))
     return caption
 
