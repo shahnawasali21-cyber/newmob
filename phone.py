@@ -563,7 +563,7 @@ PHONE = {"video": "/sdcard/Movies/post.mp4", "image": "/sdcard/Pictures/post.jpg
 
 
 def ascii_clean(s):
-    s = (s or "").replace("\r", "").replace("@", "")
+    s = (s or "").replace("\r", "")
     return re.sub(r"[ \t]+", " ", s.encode("ascii", "ignore").decode()).strip()
 
 
