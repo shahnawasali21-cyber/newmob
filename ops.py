@@ -513,33 +513,81 @@ def _caption_split(description):
     return [p.strip(" .,!?:;—–-") for p in parts if p.strip(" .,!?:;—–-")]
 
 
-def _caption_variations(description, limit=200):
+def _caption_variations(description, limit=500):
+    """Generate varied captions from the whole description, preserving its meaning/content."""
     text = _caption_clean(description)
     parts = _caption_split(text)
     if not text:
         return []
     candidates = []
+    seen = set()
 
     def add(value):
         value = _caption_clean(value).strip(" ,;:-")
-        if value and value not in candidates:
+        key = _caption_normalize(value)
+        if value and key and key not in seen:
+            seen.add(key)
             candidates.append(value)
 
-    add(text)
-    for part in parts:
-        if len(part.split()) >= 4:
-            add(part)
-    if len(parts) > 1:
-        for sep in (", ", "; ", " — ", ". "):
-            add(sep.join(parts))
-        # Same extractive permutation method as the Flask Caption Studio.
-        for perm in itertools.islice(itertools.permutations(parts), 200):
-            if len(candidates) >= limit * 4:
-                break
-            add(", ".join(perm))
-            add(" — ".join(perm))
-    return candidates[:max(limit * 4, limit)]
+    # Safe wording alternatives only; don't invent facts or add unrelated claims.
+    replacements = [
+        (r"\bI am\b", "I'm"), (r"\bI’m\b", "I'm"),
+        (r"\bdo not\b", "don't"), (r"\bdon't\b", "do not"),
+        (r"\bwant to\b", "wanna"), (r"\bwanna\b", "want to"),
+        (r"\bcome and\b", "come &"), (r"\band\b", "&"),
+        (r"\bvery\b", "really"), (r"\breally\b", "very"),
+        (r"\benjoy\b", "love"), (r"\blove\b", "enjoy"),
+        (r"\bmessage me\b", "DM me"), (r"\bDM me\b", "message me"),
+        (r"\bfeel free to\b", "you can"), (r"\byou can\b", "feel free to"),
+        (r"\bhello\b", "hey"), (r"\bhey\b", "hello"),
+        (r"\bchat\b", "talk"), (r"\btalk\b", "chat"),
+        (r"\bsometimes\b", "at times"), (r"\bat times\b", "sometimes"),
+    ]
 
+    add(text)
+    # Include complete description in varied sentence/phrase arrangements.
+    if len(parts) > 1:
+        for sep in (". ", " — ", ", ", " | ", "; "):
+            add(sep.join(parts))
+        shuffled = parts[:]
+        for _ in range(min(80, limit)):
+            random.shuffle(shuffled)
+            for sep in (". ", " — ", ", "):
+                add(sep.join(shuffled))
+                if len(candidates) >= limit:
+                    break
+            if len(candidates) >= limit:
+                break
+        # Reorder comma-separated clauses, keeping all clauses.
+        clauses = [p.strip() for p in re.split(r",\s+", text) if p.strip()]
+        if len(clauses) > 1:
+            for _ in range(min(60, limit)):
+                random.shuffle(clauses)
+                add(", ".join(clauses))
+                add(" — ".join(clauses))
+                if len(candidates) >= limit:
+                    break
+
+    # Generate phrasing variants from the full source and sentence permutations.
+    bases = candidates[:]
+    for base in bases:
+        for pattern, replacement in replacements:
+            if re.search(pattern, base, re.I):
+                add(re.sub(pattern, replacement, base, count=1, flags=re.I))
+                if len(candidates) >= limit:
+                    break
+        if len(candidates) >= limit:
+            break
+
+    # CTA-like ending moves and punctuation styles create additional unique full captions.
+    for base in bases:
+        add(base.rstrip(".!") + " ✨")
+        add(base.rstrip(".!") + " 💖")
+        add(base.rstrip(".!") + " 😉")
+        if len(candidates) >= limit:
+            break
+    random.shuffle(candidates)
+    return candidates[:limit]
 
 def _caption_cta_styles(sentence, url):
     if not CAPTION_LINK_MARKER.search(sentence):
@@ -580,11 +628,11 @@ def _caption_normalize(s):
 
 
 def _caption_body(caption):
+    """Compare the entire caption, not just the first paragraph; ignore link and hashtags."""
     caption = caption or ""
-    if "\n\n" in caption:
-        return caption.split("\n\n")[0]
-    return re.sub(r"\s+https?://\S+\s*$", "", caption)
-
+    caption = re.sub(r"https?://\S+|share\.google/\S+", " ", caption, flags=re.I)
+    caption = re.sub(r"(?<!\w)#\w+", " ", caption)
+    return re.sub(r"\s+", " ", caption).strip()
 
 def _caption_too_similar(candidate, existing, threshold=CAPTION_SIMILARITY):
     normalized = _caption_normalize(_caption_body(candidate))
