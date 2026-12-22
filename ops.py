@@ -545,7 +545,7 @@ def description_caption(account):
     cta = re.sub(r"(?i)\[(?:your\s+)?full\s*name\]|\{(?:your\s+)?full\s*name\}", name, cta)
     # Replace generic hard-coded intro names such as "My name is Nb" with
     # the posting account's Credentials display/full name, when available.
-    if name and name != username:
+    if name:
         intro = r'(?i)(\bmy\s+name\s+is\s+["“]?)[\w.-]{1,40}(["”]?)'
         caption = re.sub(intro, lambda m: m.group(1) + name + m.group(2), caption)
         cta = re.sub(intro, lambda m: m.group(1) + name + m.group(2), cta)
