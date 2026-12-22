@@ -577,15 +577,21 @@ def norm_tags(raw):
 
 
 def build_caption(text, tags_raw, link_url=""):
-    d, tags = ascii_clean(text).replace("\n", " "), norm_tags(tags_raw)
+    d, tags = ascii_clean(text).replace("\\n", " "), norm_tags(tags_raw)
     link = (link_url or "").strip()
-    join = lambda d, g: "\n\n".join(x for x in (d, " ".join(g), link) if x)
+    marker = r"(?i)\\[(?:your\\s+)?link\\]|\\{(?:your\\s+)?link\\}"
+    if link:
+        d = re.sub(marker, lambda _: link, d)
+    else:
+        d = re.sub(marker, "", d)
+    # A template may already include the account URL in its CTA; don't append it twice.
+    append_link = bool(link) and link not in d
+    join = lambda body, hashtags: "\\n\\n".join(x for x in (body, " ".join(hashtags), link if append_link else "") if x)
     c = join(d, tags)
     if len(c) <= LIMIT:
         return c
-    # Keep the link intact; shorten description and drop hashtags only if needed.
     suffix = join("", tags)
-    room = LIMIT - len(suffix) - (2 if suffix and d else 0) - (len(link) + 2 if link else 0)
+    room = LIMIT - len(suffix) - (2 if suffix and d else 0) - (len(link) + 2 if append_link else 0)
     if room > 20:
         d = d[:room - 3].rstrip() + "..."
         c = join(d, tags)
@@ -596,7 +602,7 @@ def build_caption(text, tags_raw, link_url=""):
         tags.pop()
         c = join(d, tags)
     if len(c) > LIMIT:
-        c = link[:LIMIT]
+        c = link[:LIMIT] if append_link else c[:LIMIT]
     return c
 
 
