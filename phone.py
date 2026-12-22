@@ -178,7 +178,8 @@ def verify_composer_caption(expected, link_url=""):
         raise RuntimeError("Composer field disappeared before caption verification")
     actual = nodes[0].get("text") or ""
     exact = actual == expected
-    link_ok = not link_url or link_url in actual
+    expected_link_text = re.sub(r"^https?://", "", link_url, flags=re.I)
+    link_ok = not expected_link_text or expected_link_text in actual
     emoji_expected = any(ord(ch) > 0xFFFF for ch in expected)
     emoji_ok = not emoji_expected or any(ord(ch) > 0xFFFF for ch in actual)
     log(f"composer readback: exact={exact}, full_link={link_ok}, emoji_present={emoji_ok}, chars={len(actual)}")
