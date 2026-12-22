@@ -579,7 +579,7 @@ def norm_tags(raw):
 def build_caption(text, tags_raw, link_url=""):
     d, tags = ascii_clean(text).replace("\\n", " "), norm_tags(tags_raw)
     link = (link_url or "").strip()
-    marker = r"(?i)\\[(?:your\\s+)?link\\]|\\{(?:your\\s+)?link\\}"
+    marker = r"(?i)\[(?:your\\s+)?link\]|\\{(?:your\\s+)?link\\}"
     if link:
         d = re.sub(marker, lambda _: link, d)
     else:
