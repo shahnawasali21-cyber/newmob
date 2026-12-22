@@ -147,51 +147,43 @@ def tap(n):
 
 
 def ensure_unicode_ime():
-    """Install and activate the Unicode IME, waiting until Android registers its service."""
+    """Install and activate ADBKeyboard, accounting for Android 16 IME list format."""
     apk = os.path.join(os.getcwd(), "ADBKeyboard.apk")
     ime_id = "com.android.adbkeyboard/.AdbIME"
     package = "com.android.adbkeyboard"
     if not os.path.isfile(apk):
-        raise RuntimeError("Unicode-safe ADBKeyboard.apk missing; workflow must download it before emulator launch")
-
-    # The upstream release APK is a debug/test build; -t is required on Android
-    # for test-only APKs. Reinstall cleanly to avoid a stale/broken package state.
+        raise RuntimeError("ADBKeyboard.apk missing; workflow must download it before emulator launch")
     adb("shell", "pm", "uninstall", package, timeout=60)
     rc, out, err = adb_rc("install", "-r", "-t", apk, timeout=180)
     if rc != 0 or "Success" not in out:
-        raise RuntimeError("Could not install Unicode ADB keyboard: " + (err or out)[-500:])
-
-    # Package installation and InputMethodManager discovery are asynchronous on
-    # emulators. Never run ime enable/set until the IME is actually listed.
-    registered = False
-    for attempt in range(30):
-        listed = adb("shell", "ime", "list", "-s", timeout=30)
-        if ime_id in listed:
-            registered = True
+        raise RuntimeError("ADBKeyboard install failed: " + (err or out)[-500:])
+    # Android 16 ADBKeyboard v2.5-dev may appear as '/0/com.android.adbkeyboard'
+    # in the full IME list, while the short list omits it.
+    short_list = full_list = ""
+    for _ in range(30):
+        short_list = adb("shell", "ime", "list", "-s", timeout=30)
+        full_list = adb("shell", "ime", "list", "-a", timeout=30)
+        if ime_id in short_list or package in full_list:
             break
         time.sleep(1)
-    if not registered:
-        packages = adb("shell", "pm", "list", "packages", "-f", timeout=30)
+    else:
         services = adb("shell", "dumpsys", "package", package, timeout=30)
-        ime_list = adb("shell", "ime", "list", "-a", timeout=30)
-        raise RuntimeError(
-            "ADBKeyboard APK installed but Android did not register IME "
-            + ime_id + ". Short IME list: " + listed[-300:]
-            + "; package present=" + str(package in packages)
-            + "; package service details=" + services[-700:]
-            + "; all IMEs=" + ime_list[-500:]
-        )
-
+        raise RuntimeError("ADBKeyboard absent from IME registry. short="
+                           + short_list[-400:] + "; full=" + full_list[-600:]
+                           + "; services=" + services[-1200:])
     rc, out, err = adb_rc("shell", "ime", "enable", ime_id, timeout=30)
     if rc != 0:
-        raise RuntimeError("Could not enable registered Unicode ADB keyboard: " + (err or out)[-400:])
+        raise RuntimeError("ADBKeyboard enable failed: " + (err or out)[-600:]
+                           + "; ime list -a=" + full_list[-600:])
     rc, out, err = adb_rc("shell", "ime", "set", ime_id, timeout=30)
     if rc != 0:
-        raise RuntimeError("Could not select registered Unicode ADB keyboard: " + (err or out)[-400:])
+        raise RuntimeError("ADBKeyboard set failed: " + (err or out)[-600:]
+                           + "; ime list -a=" + full_list[-600:])
     selected = adb("shell", "settings", "get", "secure", "default_input_method").strip()
     if selected != ime_id:
-        raise RuntimeError("ADBKeyboard selection verification failed; default_input_method=" + selected)
-    log("Unicode-safe ADBKeyboard installed, registered, enabled and active")
+        raise RuntimeError("ADBKeyboard selection verification failed; default_input_method="
+                           + selected + "; expected=" + ime_id)
+    log("ADBKeyboard registered, enabled and selected")
 
 
 def paste_text_unicode(text):
