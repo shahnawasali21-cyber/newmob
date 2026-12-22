@@ -624,7 +624,7 @@ def build_caption(text, tags_raw, link_url="", cta=""):
     # Show URLs without the scheme as requested, but retain the entire host/path/query.
     display_link = re.sub(r"^https?://", "", full_link, flags=re.I)
     fixed_tags = ["#amateur", "#finnish", "#redhead", "#smalltits"]
-    marker = r"(?i)\\[(?:your\\s+)?link\\]|\\{(?:your\\s+)?link\\}"
+    marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
 
     if display_link:
         call = re.sub(marker, lambda _: display_link, call)
@@ -639,23 +639,23 @@ def build_caption(text, tags_raw, link_url="", cta=""):
     cta_link = call + (" " + link_line if link_line else "")
     pieces = [x for x in (body, call, link_line, tags_line) if x and x.strip()]
     styles = [
-        "\\n".join(pieces),
-        "\\n".join(x for x in (body, cta_link, tags_line) if x),
-        "\\n\\n".join(pieces),
-        "\\n".join(x for x in (body, cta_link) if x) + "\\n\\n" + tags_line,
-        "\\n\\n".join(x for x in (body, call, link_line, "\\n".join(fixed_tags)) if x),
+        "\n".join(pieces),
+        "\n".join(x for x in (body, cta_link, tags_line) if x),
+        "\n\n".join(pieces),
+        "\n".join(x for x in (body, cta_link) if x) + "\n\n" + tags_line,
+        "\n\n".join(x for x in (body, call, link_line, "\n".join(fixed_tags)) if x),
     ]
     style_index = random.randrange(len(styles))
     caption = styles[style_index].strip()
     log(f"caption layout style: {style_index + 1}/5")
 
     # URL + CTA + required tags are never shortened. Trim only the main caption body.
-    suffix = "\\n".join(x for x in (call, link_line, tags_line) if x)
+    suffix = "\n".join(x for x in (call, link_line, tags_line) if x)
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
         reserved = graphemes(suffix) + (1 if body and suffix else 0)
         room = max(0, LIMIT - reserved)
         body = trim_graphemes(body, room)
-        caption = "\\n".join(x for x in (body, call, link_line, tags_line) if x and x.strip())
+        caption = "\n".join(x for x in (body, call, link_line, tags_line) if x and x.strip())
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
         # Better to fail visibly than silently cut the user's complete URL or CTA.
         raise ValueError("Caption exceeds Bluesky's 300-grapheme/3000-byte limit even with body trimmed; shorten CTA/tags or use a shorter source URL.")
