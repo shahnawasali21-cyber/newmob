@@ -653,7 +653,7 @@ def norm_tags(raw):
 
 
 def build_caption(text, tags_raw, link_url="", cta=""):
-    """Randomize five readable layouts using actual newline characters."""
+    """Choose a random one of five layouts and fit safely within Bluesky's limits."""
     body, call = ascii_clean(text), ascii_clean(cta)
     full_link = (link_url or "").strip()
     display_link = re.sub(r"^https?://", "", full_link, flags=re.I)
@@ -671,33 +671,40 @@ def build_caption(text, tags_raw, link_url="", cta=""):
 
     tags_inline = " ".join(fixed_tags)
     tags_vertical = "\n".join(fixed_tags)
-    cta_link_separate = call + ("\n" + display_link if display_link else "")
-    cta_link_inline = call + ((" " + display_link) if display_link else "")
-    styles = [
-        "\n\n".join(x for x in (body, cta_link_separate, tags_inline) if x),
-        "\n\n".join(x for x in (body, cta_link_inline, tags_inline) if x),
-        "\n\n".join(x for x in (body, call, display_link, tags_inline) if x),
-        "\n\n".join(x for x in (body, cta_link_inline, tags_inline) if x),
-        "\n\n".join(x for x in (body, cta_link_separate, tags_vertical) if x),
+    layouts = [
+        (body, call + ("\n" + display_link if display_link else ""), tags_inline),
+        (body, call + ((" " + display_link) if display_link else ""), tags_inline),
+        (body, call, display_link, tags_inline),
+        (body, call + ((" " + display_link) if display_link else ""), tags_inline),
+        (body, call + ("\n" + display_link if display_link else ""), tags_vertical),
     ]
-    style_index = random.randrange(len(styles))
-    caption = styles[style_index].strip()
-    log(f"caption layout style: {style_index + 1}/5")
+    style_index = random.randrange(5)
+    parts = list(layouts[style_index])
+    caption = "\n\n".join(x for x in parts if x).strip()
+
+    # Fit caption instead of failing a whole account/job. First trim only the bio/body,
+    # then compact paragraph spacing; preserve full URL and all fixed hashtags.
+    if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
+        fixed = "\n\n".join(x for x in parts[1:] if x)
+        room = max(0, LIMIT - graphemes(fixed) - (2 if fixed and parts[0] else 0))
+        parts[0] = trim_graphemes(parts[0], room)
+        caption = "\n\n".join(x for x in parts if x).strip()
 
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        fixed = "\n\n".join(x for x in (cta_link_separate, tags_vertical if style_index == 4 else tags_inline) if x)
-        room = max(0, LIMIT - graphemes(fixed) - (2 if body and fixed else 0))
-        body = trim_graphemes(body, room)
-        styles = [
-            "\n\n".join(x for x in (body, cta_link_separate, tags_inline) if x),
-            "\n\n".join(x for x in (body, cta_link_inline, tags_inline) if x),
-            "\n\n".join(x for x in (body, call, display_link, tags_inline) if x),
-            "\n\n".join(x for x in (body, cta_link_inline, tags_inline) if x),
-            "\n\n".join(x for x in (body, cta_link_separate, tags_vertical) if x),
-        ]
-        caption = styles[style_index].strip()
+        # Long CTA is the next variable component. Keep link and tags intact;
+        # shorten CTA only as much as required, using a compact one-blank-line layout.
+        tags = tags_vertical if style_index == 4 else tags_inline
+        mandatory = "\n".join(x for x in (display_link, tags) if x)
+        cta_room = max(0, LIMIT - graphemes(mandatory) - (1 if call and mandatory else 0))
+        call = trim_graphemes(call, cta_room)
+        caption = "\n\n".join(x for x in (parts[0], call + ("\n" + display_link if display_link else ""), tags) if x).strip()
+
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        raise ValueError("Caption exceeds Bluesky's 300-grapheme/3000-byte limit even after trimming body.")
+        # Last-resort compact format: full URL and hashtags remain, body/CTA dropped.
+        caption = "\n".join(x for x in (display_link, tags_inline) if x)
+    if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
+        raise ValueError("Required link and hashtags alone exceed Bluesky's caption limit.")
+    log(f"caption layout style: {style_index + 1}/5")
     log("caption preview:", repr(caption[:250]))
     return caption
 
