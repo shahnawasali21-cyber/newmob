@@ -554,30 +554,7 @@ def _caption_variations(description, limit=500):
     ]
 
     add(text)
-    # Include complete description in varied sentence/phrase arrangements.
-    if len(parts) > 1:
-        for sep in (". ", " — ", ", ", " | ", "; "):
-            add(sep.join(parts))
-        shuffled = parts[:]
-        for _ in range(min(80, limit)):
-            random.shuffle(shuffled)
-            for sep in (". ", " — ", ", "):
-                add(sep.join(shuffled))
-                if len(candidates) >= limit:
-                    break
-            if len(candidates) >= limit:
-                break
-        # Reorder comma-separated clauses, keeping all clauses.
-        clauses = [p.strip() for p in re.split(r",\s+", text) if p.strip()]
-        if len(clauses) > 1:
-            for _ in range(min(60, limit)):
-                random.shuffle(clauses)
-                add(", ".join(clauses))
-                add(" — ".join(clauses))
-                if len(candidates) >= limit:
-                    break
-
-    # Generate phrasing variants from the full source and sentence permutations.
+    # Do not shuffle clauses/sentences: that creates nonsensical captions.\n    # Generate phrasing variants from the full source and sentence permutations.
     bases = candidates[:]
     for base in bases:
         for pattern, replacement in replacements:
