@@ -147,18 +147,51 @@ def tap(n):
 
 
 def ensure_unicode_ime():
+    """Install and activate the Unicode IME, waiting until Android registers its service."""
     apk = os.path.join(os.getcwd(), "ADBKeyboard.apk")
+    ime_id = "com.android.adbkeyboard/.AdbIME"
+    package = "com.android.adbkeyboard"
     if not os.path.isfile(apk):
         raise RuntimeError("Unicode-safe ADBKeyboard.apk missing; workflow must download it before emulator launch")
-    rc, out, err = adb_rc("install", "-r", apk, timeout=120)
+
+    # The upstream release APK is a debug/test build; -t is required on Android
+    # for test-only APKs. Reinstall cleanly to avoid a stale/broken package state.
+    adb("shell", "pm", "uninstall", package, timeout=60)
+    rc, out, err = adb_rc("install", "-r", "-t", apk, timeout=180)
+    if rc != 0 or "Success" not in out:
+        raise RuntimeError("Could not install Unicode ADB keyboard: " + (err or out)[-500:])
+
+    # Package installation and InputMethodManager discovery are asynchronous on
+    # emulators. Never run ime enable/set until the IME is actually listed.
+    registered = False
+    for attempt in range(30):
+        listed = adb("shell", "ime", "list", "-s", timeout=30)
+        if ime_id in listed:
+            registered = True
+            break
+        time.sleep(1)
+    if not registered:
+        packages = adb("shell", "pm", "list", "packages", "-f", timeout=30)
+        services = adb("shell", "dumpsys", "package", package, timeout=30)
+        ime_list = adb("shell", "ime", "list", "-a", timeout=30)
+        raise RuntimeError(
+            "ADBKeyboard APK installed but Android did not register IME "
+            + ime_id + ". Short IME list: " + listed[-300:]
+            + "; package present=" + str(package in packages)
+            + "; package service details=" + services[-700:]
+            + "; all IMEs=" + ime_list[-500:]
+        )
+
+    rc, out, err = adb_rc("shell", "ime", "enable", ime_id, timeout=30)
     if rc != 0:
-        raise RuntimeError("Could not install Unicode ADB keyboard: " + (err or out)[-300:])
-    for args in (("shell", "ime", "enable", "com.android.adbkeyboard/.AdbIME"),
-                 ("shell", "ime", "set", "com.android.adbkeyboard/.AdbIME")):
-        rc, out, err = adb_rc(*args, timeout=30)
-        if rc != 0:
-            raise RuntimeError("Could not activate Unicode ADB keyboard: " + (err or out)[-300:])
-    log("Unicode-safe ADBKeyboard installed and active")
+        raise RuntimeError("Could not enable registered Unicode ADB keyboard: " + (err or out)[-400:])
+    rc, out, err = adb_rc("shell", "ime", "set", ime_id, timeout=30)
+    if rc != 0:
+        raise RuntimeError("Could not select registered Unicode ADB keyboard: " + (err or out)[-400:])
+    selected = adb("shell", "settings", "get", "secure", "default_input_method").strip()
+    if selected != ime_id:
+        raise RuntimeError("ADBKeyboard selection verification failed; default_input_method=" + selected)
+    log("Unicode-safe ADBKeyboard installed, registered, enabled and active")
 
 
 def paste_text_unicode(text):
