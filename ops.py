@@ -396,6 +396,7 @@ DEFAULT_SETTINGS = [
     ["videos_percent", "70", "Share of posts that are videos"],
     ["posts_per_account", "5", "Posts per account per run (the workflow input max_videos overrides this when not 0)"],
     ["LINK_PERCENTAGE", "0", "Percentage of posts that include the account link from Credentials (bio_link/profile_link/website/link/url) in their caption (0-100)"],
+    ["AUTO_CAPTIONS_ENABLED", "TRUE", "Generate a caption from the Description tab for each image/video post (TRUE/FALSE)"],
 ]
 
 
@@ -425,7 +426,7 @@ def load_settings():
     return {"images_percent": _int(raw.get("images_percent"), 30),
             "videos_percent": _int(raw.get("videos_percent"), 70),
             "posts_per_account": _int(raw.get("posts_per_account"), 5),
-            "LINK_PERCENTAGE": min(100, _int(raw.get("link_percentage"), 0))}
+            "LINK_PERCENTAGE": min(100, _int(raw.get("link_percentage"), 0)),\n            "AUTO_CAPTIONS_ENABLED": str(raw.get("auto_captions_enabled", "true")).strip().lower() in ("1", "true", "yes", "on")}
 
 
 def plan_types(n, img_pct, vid_pct):
@@ -464,6 +465,35 @@ def is_open(status):
     return s in ("", "pending", "new", "todo") or (os.environ.get("RETRY_FAILED") == "true" and s == "failed")
 
 
+
+def description_caption(account):
+    """Choose a caption template from the Google Sheet Description tab and personalize it to this account."""
+    import gspread
+    try:
+        ws = retry(book().worksheet, "Description")
+    except gspread.WorksheetNotFound:
+        return ""
+    rows = retry(ws.get_all_values)
+    if not rows:
+        return ""
+    # Accept either a single-column description list or a header-based sheet.
+    headers = [canon(x) for x in rows[0]]
+    col = next((headers.index(x) for x in ("description", "caption", "text", "template") if x in headers), 0)
+    templates = [r[col].strip() for r in rows[1:] if len(r) > col and r[col].strip()]
+    if not templates:
+        templates = [r[0].strip() for r in rows if r and r[0].strip()]
+    if not templates:
+        return ""
+    caption = random.choice(templates)
+    username = (account.get("username") or os.environ.get("BSKY_USER", "")).strip().lstrip("@")
+    name = pick(account, "name", "display_name", "full_name") or username
+    # Normalize common template identity placeholders and replace embedded handles with this posting account.
+    caption = re.sub(r"(?i)\\[(?:your\\s+)?name\\]|\\{(?:your\\s+)?name\\}", name, caption)
+    caption = re.sub(r"(?<![\\w.+-])@[\\w.-]+", "@" + username, caption) if username else caption
+    caption = re.sub(r"(?i)\\[(?:your\\s+)?username\\]|\\{(?:your\\s+)?username\\}", "@" + username, caption)
+    return caption.strip()
+
+
 def claim(kind):
     """Write 'claimed|user|token' into Status of one open row of this kind and read it back, so parallel jobs
     never post the same row. Returns a dict or None."""
@@ -483,7 +513,7 @@ def claim(kind):
         time.sleep(3 + random.random() * 2)
         if (retry(ws.cell, row, col["status"]).value or "").strip() == mark:
             return {"row": row, "kind": kind, "file_name": _cell(vals, i, col["file_name"]),
-                    "caption": _cell(vals, i, col.get("caption")), "hashtags": _cell(vals, i, col.get("hashtags")),
+                    "caption": (description_caption(my_row(accounts()[2]) or {}) if load_settings().get("AUTO_CAPTIONS_ENABLED") else "") or _cell(vals, i, col.get("caption")), "hashtags": _cell(vals, i, col.get("hashtags")),
                     "link_url": _cell(vals, i, col.get("link_url") or col.get("link") or col.get("url")) or os.environ.get("BSKY_LINK", "").strip(),
                     "mega_account": _cell(vals, i, col.get("mega_account") or col.get("mega_remote") or col.get("remote"))}
     return None
