@@ -97,14 +97,32 @@ jobs:
           curl -fsSL https://rclone.org/install.sh | sudo bash > /dev/null
           python3 ops.py fetch --session
 
-      - name: Install ffmpeg (needed to convert videos / compress images before posting)
+      - name: Install ffmpeg (fast path; no full apt mirror update)
         if: steps.fetch.outputs.exists == 'true' && inputs.post_videos
         timeout-minutes: 6
         run: |
-          # Bound slow Ubuntu package mirrors so one account doesn't sit for ages.
-          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 update -qq
-          sudo apt-get install -y -qq -o Acquire::Retries=2 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 ffmpeg
-          ffmpeg -version | head -1
+          # Hosted Ubuntu images often already include ffmpeg; avoid apt-get update (it can
+          # spend many minutes syncing slow mirrors). Install from runner's package indexes.
+          if command -v ffmpeg >/dev/null 2>&1; then
+            echo "ffmpeg already available: $(command -v ffmpeg)"
+            ffmpeg -version | head -1
+            exit 0
+          fi
+          if timeout 210s sudo apt-get install -y --no-install-recommends -qq \
+              -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 ffmpeg; then
+            ffmpeg -version | head -1
+            exit 0
+          fi
+          echo "apt ffmpeg install failed or timed out; trying a standalone static build."
+          mkdir -p "$HOME/.local/bin"
+          curl --retry 2 --connect-timeout 15 --max-time 150 -fsSL \
+            https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz -o /tmp/ffmpeg-static.tar.xz
+          tar -xJf /tmp/ffmpeg-static.tar.xz -C /tmp
+          FF_DIR="$(find /tmp -maxdepth 1 -type d -name 'ffmpeg-*-amd64-static' | head -1)"
+          test -x "$FF_DIR/ffmpeg"
+          install -m 0755 "$FF_DIR/ffmpeg" "$HOME/.local/bin/ffmpeg"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/ffmpeg" -version | head -1
 
       - name: Check PostPlan + Settings
         if: steps.fetch.outputs.exists == 'true' && inputs.post_videos
