@@ -618,10 +618,10 @@ def norm_tags(raw):
 
 
 def build_caption(text, tags_raw, link_url="", cta=""):
-    """Build a readable caption within Bluesky's 300-grapheme / 3,000-byte limit."""
+    """Build a fixed, readable caption: body, CTA, link, then the required hashtags."""
     body, call, link = ascii_clean(text), ascii_clean(cta), (link_url or "").strip()
-    all_tags = norm_tags(tags_raw)
-    marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
+    fixed_tags = ["#amateur", "#finnish", "#redhead", "#smalltits"]
+    marker = r"(?i)\\[(?:your\\s+)?link\\]|\\{(?:your\\s+)?link\\}"
 
     if link:
         call = re.sub(marker, lambda _: link, call)
@@ -630,25 +630,20 @@ def build_caption(text, tags_raw, link_url="", cta=""):
         call = re.sub(marker, "", call)
         body = re.sub(marker, "", body)
 
+    # Do not duplicate a URL already present in the caption or CTA.
     link_line = link if link and link not in call and link not in body else ""
-    fixed = "\n".join(x for x in (call, link_line) if x)
-    selected = []
-    for tag in all_tags:
-        trial = " ".join(selected + [tag])
-        reserve = "\n".join(x for x in (fixed, trial) if x)
-        if graphemes(reserve) <= LIMIT and len(reserve.encode("utf-8")) <= 3000:
-            selected.append(tag)
-    tag_line = " ".join(selected)
-    suffix = "\n".join(x for x in (tag_line, call, link_line) if x)
+    parts = [body, call, link_line, " ".join(fixed_tags)]
+    caption = "\\n".join(x.strip() for x in parts if x and x.strip())
+
+    # Keep the required hashtags, CTA and link intact; trim only the body first
+    # if Bluesky's 300-grapheme / 3,000-byte limit is exceeded.
+    suffix = "\\n".join(x for x in (call, link_line, " ".join(fixed_tags)) if x)
     room = max(0, LIMIT - graphemes(suffix) - (1 if body and suffix else 0))
     body = trim_graphemes(body, room)
-    # Vary the order of caption parts per post; keep the description, tags, CTA and link.
-    layouts = [(body, tag_line, call, link_line), (body, call, tag_line, link_line),
-               (body, link_line, tag_line, call), (tag_line, body, call, link_line),
-               (body, tag_line, link_line, call)]
-    caption = "\n".join(x for x in random.choice(layouts) if x)
+    caption = "\\n".join(x.strip() for x in (body, call, link_line, " ".join(fixed_tags)) if x and x.strip())
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        caption = "\n".join(x for x in (tag_line, call, link_line) if x)
+        # Preserve the mandatory hashtags and make the CTA/link as concise as possible.
+        caption = "\\n".join(x for x in (call, link_line, " ".join(fixed_tags)) if x)
         caption = trim_graphemes(caption, LIMIT)
     return caption
 
