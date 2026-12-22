@@ -496,20 +496,20 @@ def is_open(status):
 CAPTION_HISTORY_TAB = "CaptionHistory"
 CAPTION_HISTORY_LIMIT = 10000
 CAPTION_SIMILARITY = 0.82
-CAPTION_LINK_MARKER = re.compile(r"(?i)\\[(?:your\\s+)?link\\]|\\{(?:your\\s+)?link\\}")
+CAPTION_LINK_MARKER = re.compile(r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}")
 
 
 def _caption_clean(s):
-    return re.sub(r"\\s+", " ", (s or "").strip())
+    return re.sub(r"\s+", " ", (s or "").strip())
 
 
 def _caption_sentences(text):
-    return [s for s in re.split(r"(?<=[.!?])\\s+", _caption_clean(text)) if s]
+    return [s for s in re.split(r"(?<=[.!?])\s+", _caption_clean(text)) if s]
 
 
 def _caption_split(description):
     text = _caption_clean(description)
-    parts = re.split(r"(?<=[.!?;])\\s+|\\s+[—–-]\\s+|\\s*,\\s+", text)
+    parts = re.split(r"(?<=[.!?;])\s+|\s+[—–-]\s+|\s*,\s+", text)
     return [p.strip(" .,!?:;—–-") for p in parts if p.strip(" .,!?:;—–-")]
 
 
@@ -554,7 +554,7 @@ def _caption_cta_styles(sentence, url):
         if len(clauses) > 1:
             heads.append(", ".join(clauses[::-1]))
         for h in heads:
-            styles.extend([f"{h}: {url}", f"{h} → {url}", f"{h} —\\n{url}", f"{url} ← {h}"])
+            styles.extend([f"{h}: {url}", f"{h} → {url}", f"{h} —\n{url}", f"{url} ← {h}"])
     return list(dict.fromkeys(styles))
 
 
@@ -574,16 +574,16 @@ def _caption_options(desc, ctas, url):
 
 def _caption_normalize(s):
     s = (s or "").lower()
-    s = re.sub(r"https?://\\S+", "<url>", s)
-    s = re.sub(r"[^\\w<>\\s]", " ", s)
-    return re.sub(r"\\s+", " ", s).strip()
+    s = re.sub(r"https?://\S+", "<url>", s)
+    s = re.sub(r"[^\w<>\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def _caption_body(caption):
     caption = caption or ""
-    if "\\n\\n" in caption:
-        return caption.split("\\n\\n")[0]
-    return re.sub(r"\\s+https?://\\S+\\s*$", "", caption)
+    if "\n\n" in caption:
+        return caption.split("\n\n")[0]
+    return re.sub(r"\s+https?://\S+\s*$", "", caption)
 
 
 def _caption_too_similar(candidate, existing, threshold=CAPTION_SIMILARITY):
@@ -659,15 +659,15 @@ def description_caption(account):
 
     # Use the same name / username substitutions as the Flask app.
     def personalize(text):
-        text = re.sub(r"(?i)\\[(?:your\\s+)?name\\]|\\{(?:your\\s+)?name\\}", name, text)
-        text = re.sub(r"(?i)\\[(?:your\\s+)?full\\s*name\\]|\\{(?:your\\s+)?full\\s*name\\}", name, text)
+        text = re.sub(r"(?i)\[(?:your\s+)?name\]|\{(?:your\s+)?name\}", name, text)
+        text = re.sub(r"(?i)\[(?:your\s+)?full\s*name\]|\{(?:your\s+)?full\s*name\}", name, text)
         if name:
-            intro = r'(?i)(\\bmy\\s+name\\s+is\\s+["“]?)[\\w.-]{1,40}(["”]?)'
+            intro = r'(?i)(\bmy\s+name\s+is\s+["“]?)[\w.-]{1,40}(["”]?)'
             text = re.sub(intro, lambda m: m.group(1) + name + m.group(2), text)
         if username:
-            text = re.sub(r"(?i)(?:https?://(?:www\\.)?bsky\\.app/profile/)?@?[a-z0-9][a-z0-9.-]*\\.bsky\\.social", "@" + username, text)
-            text = re.sub(r"(?<![\\w.+-])@[\\w.-]+", "@" + username, text)
-            text = re.sub(r"(?i)\\[(?:your\\s+)?username\\]|\\{(?:your\\s+)?username\\}", "@" + username, text)
+            text = re.sub(r"(?i)(?:https?://(?:www\.)?bsky\.app/profile/)?@?[a-z0-9][a-z0-9.-]*\.bsky\.social", "@" + username, text)
+            text = re.sub(r"(?<![\w.+-])@[\w.-]+", "@" + username, text)
+            text = re.sub(r"(?i)\[(?:your\s+)?username\]|\{(?:your\s+)?username\}", "@" + username, text)
         return text
 
     entries = [{"caption": personalize(e["caption"]), "ctas": [personalize(c) for c in e["ctas"]]}
@@ -691,7 +691,7 @@ def description_caption(account):
                 if url:
                     caption = CAPTION_LINK_MARKER.sub(lambda _: url, caption)
                 has_link = bool(url and url in caption)
-                full = caption if has_link or not cta else f"{caption}\\n\\n{cta}"
+                full = caption if has_link or not cta else f"{caption}\n\n{cta}"
                 if not _caption_too_similar(full, used):
                     return {"caption": caption.strip(), "cta": cta.strip(), "source": desc}
     return {"caption": "", "cta": "", "source": ""}
@@ -701,7 +701,7 @@ def reserve_caption(item):
     """Reserve generated caption in shared Google Sheet history to reduce parallel-run duplicates."""
     caption = (item.get("caption") or "").strip()
     cta = (item.get("cta") or "").strip()
-    full = caption if not cta else caption + "\\n\\n" + cta
+    full = caption if not cta else caption + "\n\n" + cta
     if not full:
         return
     try:
@@ -737,10 +737,14 @@ def claim(kind):
             # Prefer this posting account's Credentials bio link over any PostPlan URL.
             account_link = os.environ.get("BSKY_LINK", "").strip()
             plan_link = _cell(vals, i, col.get("link_url") or col.get("link") or col.get("url"))
-            return {"row": row, "kind": kind, "file_name": _cell(vals, i, col["file_name"]),
-                    "caption": caption, "cta": cta, "hashtags": _cell(vals, i, col.get("hashtags")),
+            item = {"row": row, "kind": kind, "file_name": _cell(vals, i, col["file_name"]),
+                    "caption": caption, "cta": cta, "caption_source": generated.get("source", ""),
+                    "hashtags": _cell(vals, i, col.get("hashtags")),
                     "link_url": account_link or plan_link,
                     "mega_account": _cell(vals, i, col.get("mega_account") or col.get("mega_remote") or col.get("remote"))}
+            if generated.get("caption"):
+                reserve_caption(item)
+            return item
     return None
 
 
