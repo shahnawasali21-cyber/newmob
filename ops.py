@@ -493,34 +493,152 @@ def is_open(status):
 
 
 
+CAPTION_HISTORY_TAB = "CaptionHistory"
+CAPTION_HISTORY_LIMIT = 10000
+CAPTION_SIMILARITY = 0.82
+CAPTION_LINK_MARKER = re.compile(r"(?i)\\[(?:your\\s+)?link\\]|\\{(?:your\\s+)?link\\}")
+
+
+def _caption_clean(s):
+    return re.sub(r"\\s+", " ", (s or "").strip())
+
+
+def _caption_sentences(text):
+    return [s for s in re.split(r"(?<=[.!?])\\s+", _caption_clean(text)) if s]
+
+
+def _caption_split(description):
+    text = _caption_clean(description)
+    parts = re.split(r"(?<=[.!?;])\\s+|\\s+[—–-]\\s+|\\s*,\\s+", text)
+    return [p.strip(" .,!?:;—–-") for p in parts if p.strip(" .,!?:;—–-")]
+
+
+def _caption_variations(description, limit=200):
+    text = _caption_clean(description)
+    parts = _caption_split(text)
+    if not text:
+        return []
+    candidates = []
+
+    def add(value):
+        value = _caption_clean(value).strip(" ,;:-")
+        if value and value not in candidates:
+            candidates.append(value)
+
+    add(text)
+    for part in parts:
+        if len(part.split()) >= 4:
+            add(part)
+    if len(parts) > 1:
+        for sep in (", ", "; ", " — ", ". "):
+            add(sep.join(parts))
+        # Same extractive permutation method as the Flask Caption Studio.
+        for perm in itertools.islice(itertools.permutations(parts), 200):
+            if len(candidates) >= limit * 4:
+                break
+            add(", ".join(perm))
+            add(" — ".join(perm))
+    return candidates[:max(limit * 4, limit)]
+
+
+def _caption_cta_styles(sentence, url):
+    if not CAPTION_LINK_MARKER.search(sentence):
+        sentence = sentence if sentence.endswith(":") else f"{sentence} [link]"
+    filled = CAPTION_LINK_MARKER.sub(lambda _: url, sentence)
+    styles = [filled]
+    end = re.search(CAPTION_LINK_MARKER.pattern + r"[.!]?$", sentence, re.I)
+    head = (sentence[:end.start()] if end else sentence).rstrip(" :.!—–-→")
+    if head and (end or sentence.endswith(":")):
+        heads = [head]
+        clauses = head.split(", ")
+        if len(clauses) > 1:
+            heads.append(", ".join(clauses[::-1]))
+        for h in heads:
+            styles.extend([f"{h}: {url}", f"{h} → {url}", f"{h} —\\n{url}", f"{url} ← {h}"])
+    return list(dict.fromkeys(styles))
+
+
+def _caption_options(desc, ctas, url):
+    if ctas:
+        choices = [(desc, c) for c in ctas]
+    else:
+        parts = _caption_sentences(desc)
+        if len(parts) < 2:
+            return [(desc, url)]
+        choices = [(" ".join(parts[:i] + parts[i + 1:]), parts[i])
+                   for i in reversed(range(len(parts)))]
+    styled = [(body, _caption_cta_styles(cta, url)) for body, cta in choices]
+    return [(body, styles[i]) for i in range(max(len(s) for _, s in styled))
+            for body, styles in styled if i < len(styles)]
+
+
+def _caption_normalize(s):
+    s = (s or "").lower()
+    s = re.sub(r"https?://\\S+", "<url>", s)
+    s = re.sub(r"[^\\w<>\\s]", " ", s)
+    return re.sub(r"\\s+", " ", s).strip()
+
+
+def _caption_body(caption):
+    caption = caption or ""
+    if "\\n\\n" in caption:
+        return caption.split("\\n\\n")[0]
+    return re.sub(r"\\s+https?://\\S+\\s*$", "", caption)
+
+
+def _caption_too_similar(candidate, existing, threshold=CAPTION_SIMILARITY):
+    normalized = _caption_normalize(_caption_body(candidate))
+    for old in existing:
+        other = _caption_normalize(_caption_body(old))
+        if normalized == other or difflib.SequenceMatcher(None, normalized, other).ratio() >= threshold:
+            return True
+    return False
+
+
+def _caption_history(ws):
+    """Read recent saved/reserved captions; runner SQLite is ephemeral, so history lives in Sheets."""
+    try:
+        history = retry(book().worksheet, CAPTION_HISTORY_TAB)
+    except Exception as e:
+        import gspread
+        if not isinstance(e, gspread.WorksheetNotFound):
+            raise
+        history = retry(book().add_worksheet, CAPTION_HISTORY_TAB, 1000, 5)
+        retry(history.update, range_name="A1", values=[["caption", "source_description", "username", "state", "created_at"]])
+        log("created CaptionHistory tab for cross-run duplicate prevention")
+    last = history.row_count
+    if last <= 1:
+        return history, []
+    first = max(2, last - CAPTION_HISTORY_LIMIT + 1)
+    values = retry(history.get, f"A{first}:E{last}")
+    captions = [r[0].strip() for r in values if r and r[0].strip()]
+    return history, captions
+
+
 def description_caption(account):
-    """Use the Flask Caption Studio's extractive Description + CTA rules."""
+    """Port of the Flask Caption Studio's extractive descriptions + CTA rules, without paid AI."""
     import gspread
     try:
         ws = retry(book().worksheet, "Description")
     except gspread.WorksheetNotFound:
-        return {"caption": "", "cta": ""}
+        return {"caption": "", "cta": "", "source": ""}
     rows = retry(ws.get_all_values)
     if not rows:
-        return {"caption": "", "cta": ""}
+        return {"caption": "", "cta": "", "source": ""}
     headers = [canon(x) for x in rows[0]]
     col = next((headers.index(x) for x in ("description", "caption", "text", "template") if x in headers), 0)
-
-    # Each cell may contain multiple lines. CTA-only lines are attached to the
-    # description above, just like the user's first Flask app.
     entries = []
-    marker = re.compile(r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}")
     for row in rows[1:]:
         if len(row) <= col or not row[col].strip():
             continue
+        # Flask accepts tab-separated per-description URL overrides too.
         for line in row[col].splitlines():
             line = line.strip()
             if not line:
                 continue
-            sentences = [x.strip() for x in re.split(r"(?<=[.!?])\s+", line) if x.strip()]
             body, ctas = [], []
-            for sentence in sentences:
-                is_cta = bool(marker.search(sentence)) or sentence.rstrip().endswith(":")
+            for sentence in _caption_sentences(line):
+                is_cta = CAPTION_LINK_MARKER.search(sentence) or sentence.rstrip().endswith(":")
                 (ctas if is_cta else body).append(sentence)
             if body:
                 entries.append({"caption": " ".join(body), "ctas": ctas})
@@ -530,36 +648,70 @@ def description_caption(account):
                 entries.append({"caption": "", "ctas": ctas})
     entries = [e for e in entries if e["caption"] or e["ctas"]]
     if not entries:
-        return {"caption": "", "cta": ""}
+        return {"caption": "", "cta": "", "source": ""}
 
-    entry = random.choice(entries)
-    caption = entry["caption"]
-    cta = random.choice(entry["ctas"]) if entry["ctas"] else ""
-    # Prefer the exact active workflow handle; sheet entries may be stale or truncated.
     username = (os.environ.get("BSKY_USER", "") or account.get("username") or "").strip().lstrip("@")
-    # Support common Credentials headers; display/full name wins over handle.
     name = pick(account, "full_name", "fullname", "display_name", "displayname", "name") or username
     name = name.strip().strip('"').strip("'")
-    caption = re.sub(r"(?i)\[(?:your\s+)?name\]|\{(?:your\s+)?name\}", name, caption)
-    cta = re.sub(r"(?i)\[(?:your\s+)?name\]|\{(?:your\s+)?name\}", name, cta)
-    caption = re.sub(r"(?i)\[(?:your\s+)?full\s*name\]|\{(?:your\s+)?full\s*name\}", name, caption)
-    cta = re.sub(r"(?i)\[(?:your\s+)?full\s*name\]|\{(?:your\s+)?full\s*name\}", name, cta)
-    # Replace generic hard-coded intro names such as "My name is Nb" with
-    # the posting account's Credentials display/full name, when available.
-    if name:
-        intro = r'(?i)(\bmy\s+name\s+is\s+["“]?)[\w.-]{1,40}(["”]?)'
-        caption = re.sub(intro, lambda m: m.group(1) + name + m.group(2), caption)
-        cta = re.sub(intro, lambda m: m.group(1) + name + m.group(2), cta)
-    if username:
-        # Dynamic placeholder: always resolve to the account selected for this run.
-        # Normalize pasted profile URLs, bare handles, @mentions, and template tokens.
-        caption = re.sub(r"(?i)(?:https?://(?:www\\.)?bsky\\.app/profile/)?@?[a-z0-9][a-z0-9.-]*\\.bsky\\.social", "@" + username, caption)
-        cta = re.sub(r"(?i)(?:https?://(?:www\\.)?bsky\\.app/profile/)?@?[a-z0-9][a-z0-9.-]*\\.bsky\\.social", "@" + username, cta)
-        caption = re.sub(r"(?<![\\w.+-])@[\\w.-]+", "@" + username, caption)
-        cta = re.sub(r"(?<![\\w.+-])@[\\w.-]+", "@" + username, cta)
-        caption = re.sub(r"(?i)\\[(?:your\\s+)?username\\]|\\{(?:your\\s+)?username\\}", "@" + username, caption)
-        cta = re.sub(r"(?i)\\[(?:your\\s+)?username\\]|\\{(?:your\\s+)?username\\}", "@" + username, cta)
-    return {"caption": caption.strip(), "cta": cta.strip()}
+    url = os.environ.get("BSKY_LINK", "").strip()
+    if url and not re.match(r"^https?://", url, re.I):
+        url = "https://" + url
+
+    # Use the same name / username substitutions as the Flask app.
+    def personalize(text):
+        text = re.sub(r"(?i)\\[(?:your\\s+)?name\\]|\\{(?:your\\s+)?name\\}", name, text)
+        text = re.sub(r"(?i)\\[(?:your\\s+)?full\\s*name\\]|\\{(?:your\\s+)?full\\s*name\\}", name, text)
+        if name:
+            intro = r'(?i)(\\bmy\\s+name\\s+is\\s+["“]?)[\\w.-]{1,40}(["”]?)'
+            text = re.sub(intro, lambda m: m.group(1) + name + m.group(2), text)
+        if username:
+            text = re.sub(r"(?i)(?:https?://(?:www\\.)?bsky\\.app/profile/)?@?[a-z0-9][a-z0-9.-]*\\.bsky\\.social", "@" + username, text)
+            text = re.sub(r"(?<![\\w.+-])@[\\w.-]+", "@" + username, text)
+            text = re.sub(r"(?i)\\[(?:your\\s+)?username\\]|\\{(?:your\\s+)?username\\}", "@" + username, text)
+        return text
+
+    entries = [{"caption": personalize(e["caption"]), "ctas": [personalize(c) for c in e["ctas"]]}
+               for e in entries]
+    try:
+        history, used = _caption_history(ws)
+    except Exception as e:
+        log(f"CaptionHistory read failed; duplicate check limited to this run: {e}")
+        history, used = None, []
+    # Randomize source order and CTA selection, then exhaust extractive permutations before repeating.
+    random.shuffle(entries)
+    for entry in entries:
+        desc, ctas = entry["caption"], entry["ctas"]
+        if not desc:
+            continue
+        options = _caption_options(desc, ctas, url) if url else [(desc, "")]
+        random.shuffle(options)
+        for body, cta in options:
+            for candidate in _caption_variations(body, 200):
+                caption = candidate
+                if url:
+                    caption = CAPTION_LINK_MARKER.sub(lambda _: url, caption)
+                has_link = bool(url and url in caption)
+                full = caption if has_link or not cta else f"{caption}\\n\\n{cta}"
+                if not _caption_too_similar(full, used):
+                    return {"caption": caption.strip(), "cta": cta.strip(), "source": desc}
+    return {"caption": "", "cta": "", "source": ""}
+
+
+def reserve_caption(item):
+    """Reserve generated caption in shared Google Sheet history to reduce parallel-run duplicates."""
+    caption = (item.get("caption") or "").strip()
+    cta = (item.get("cta") or "").strip()
+    full = caption if not cta else caption + "\\n\\n" + cta
+    if not full:
+        return
+    try:
+        history, _ = _caption_history(None)
+        retry(history.append_row, [full, item.get("caption_source", ""), os.environ.get("BSKY_USER", ""),
+                                   "claimed", time.strftime("%Y-%m-%d %H:%M:%S")], value_input_option="RAW")
+    except Exception as e:
+        log(f"CaptionHistory reserve failed: {e}")
+
+
 
 def claim(kind):
     """Write 'claimed|user|token' into Status of one open row of this kind and read it back, so parallel jobs
