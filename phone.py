@@ -606,8 +606,8 @@ def build_caption(text, tags_raw, link_url="", cta=""):
     styles = []
     if tag_line and call:
         styles.append("\n".join(x for x in (body, tag_line, call, link_line) if x))
-        styles.append("\n\n".join(x for x in (body, call) if x) + (("\n" + link_line) if link_line else ""))
         styles.append("\n".join(x for x in (body, tag_line) if x) + "\n\n" + call + (("\n" + link_line) if link_line else ""))
+        styles.append("\n".join(x for x in (body, tag_line) if x) + "\n" + call + (("\n" + link_line) if link_line else ""))
     elif call:
         styles.append("\n\n".join(x for x in (body, call) if x) + (("\n" + link_line) if link_line else ""))
         styles.append("\n".join(x for x in (body, call, link_line) if x))
