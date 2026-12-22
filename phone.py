@@ -667,7 +667,7 @@ def trim_graphemes(s, max_count):
 
 
 def norm_tags(raw):
-    """Normalize tags as whole tokens; never truncate a hashtag mid-word."""
+    """Normalize hashtags as complete tokens; never cut a tag."""
     out = []
     for t in re.split(r"[，,\s]+", ascii_clean(raw)):
         t = "#" + re.sub(r"[^\w]", "", t.lstrip("#"), flags=re.UNICODE)
@@ -676,13 +676,28 @@ def norm_tags(raw):
     return out
 
 
-def build_caption(text, tags_raw, link_url="", cta=""):
-    """Keep the description and full link; drop excess hashtags from the end as whole tags."""
+def trim_words(s, max_count):
+    """Trim only after a complete word; never leave a partial final word."""
+    if graphemes(s) <= max_count:
+        return s
+    if max_count <= 0:
+        return ""
+    prefix = trim_graphemes(s, max_count)
+    cut = max(prefix.rfind(" "), prefix.rfind("\n"), prefix.rfind("\t"))
+    return prefix[:cut].rstrip(" ,;:-") if cut > 0 else ""
+
+
+def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
+    """Keep whole words and a complete link; hashtags are optional per-post by percentage."""
     body, call = ascii_clean(text), ascii_clean(cta)
     full_link = (link_url or "").strip()
     display_link = re.sub(r"^https?://", "", full_link, flags=re.I)
     fixed_tags = ["#amateur", "#finnish", "#redhead", "#smalltits"]
     all_tags = list(dict((t.lower(), t) for t in fixed_tags + norm_tags(tags_raw)).values())
+    use_tags = bool(all_tags) and random.random() < max(0, min(100, int(hashtag_percent))) / 100.0
+    if not use_tags:
+        all_tags = []
+
     marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
     body = re.sub(marker, lambda _: display_link, body) if display_link else re.sub(marker, "", body)
     call = re.sub(marker, lambda _: display_link, call) if display_link else re.sub(marker, "", call)
@@ -704,34 +719,29 @@ def build_caption(text, tags_raw, link_url="", cta=""):
     def fits(value):
         return graphemes(value) <= LIMIT and len(value.encode("utf-8")) <= 3000
 
-    # Remove the final hashtag one at a time. Each retained hashtag stays complete.
     caption = render(body, call, all_tags)
     while all_tags and not fits(caption):
         all_tags.pop()
         caption = render(body, call, all_tags)
-
-    # Only shorten CTA/description if the text itself still exceeds the platform limit.
     if not fits(caption) and call:
-        call = trim_graphemes(call, min(45, graphemes(call)))
+        call = trim_words(call, 45)
         caption = render(body, call, all_tags)
     if not fits(caption) and call:
         call = ""
         caption = render(body, call, all_tags)
     if not fits(caption):
-        # Keep the complete URL and whole selected tags; reduce description only as a last resort.
         mandatory = render("", "", all_tags)
         room = max(0, LIMIT - graphemes(mandatory) - (1 if body and mandatory else 0))
-        body = trim_graphemes(body, room)
+        body = trim_words(body, room)
         caption = render(body, "", all_tags)
     if not fits(caption):
-        # A very long single tag can never fit; drop whole tags until it does.
         while all_tags and not fits(caption):
             all_tags.pop()
             caption = render(body, "", all_tags)
     if not fits(caption):
-        raise ValueError("Full link and caption text exceed Bluesky caption limit.")
+        raise ValueError("Complete link and whole-word caption cannot fit Bluesky limit; refusing to cut text mid-word.")
     log(f"caption layout style: {style_index + 1}/5")
-    log(f"hashtags retained: {len(all_tags)} (dropped excess tags whole; none cut)")
+    log(f"hashtags included: {bool(all_tags)} | retained: {len(all_tags)} | setting: {hashtag_percent}%")
     log("caption preview:", repr(caption[:250]))
     return caption
 
@@ -832,7 +842,7 @@ def post_one(item, idx):
     cfg = ops.load_settings()
     link_url = item.get("link_url", "").strip()
     add_link = bool(link_url) and random.random() < cfg["LINK_PERCENTAGE"] / 100.0
-    caption = build_caption(item["caption"], item.get("hashtags", ""), link_url if add_link else "", item.get("cta", ""))
+    caption = build_caption(item["caption"], item.get("hashtags", ""), link_url if add_link else "", item.get("cta", ""), cfg["HASHTAG_POST_PERCENTAGE"])
     log("Credentials/profile link included" if add_link else "Credentials/profile link omitted", f"(LINK_PERCENTAGE={cfg['LINK_PERCENTAGE']}%)")
     log("caption source:", item.get("caption_source", "PostPlan fallback"))
     log("hashtags source:", item.get("hashtags_source", "Settings selection"), "| tags:", item.get("hashtags", ""))
