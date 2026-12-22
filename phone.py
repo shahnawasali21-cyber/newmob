@@ -633,15 +633,17 @@ def build_caption(text, tags_raw, link_url="", cta=""):
     # Avoid printing the same URL twice; keep it as a separate component for layout.
     link_line = link if link and link not in call and link not in body else ""
     tags_line = " ".join(fixed_tags)
+    cta_link = call + (" " + link_line if link_line else "")
+    pieces = [x for x in (body, call, link_line, tags_line) if x and x.strip()]
     styles = [
-        [body, call, link_line, tags_line],
-        [body, "\n".join(x for x in (call, link_line) if x), tags_line],
-        [body, call, link_line, tags_line],
-        [body, call + (" " + link_line if link_line else ""), tags_line],
-        [body, call, link_line, "\n".join(fixed_tags)],
+        "\n".join(pieces),                                      # 1: each section on its own line
+        "\n".join(x for x in (body, cta_link, tags_line) if x), # 2: CTA + link together
+        "\n\n".join(pieces),                                # 3: extra blank-line spacing
+        "\n".join(x for x in (body, cta_link, "", tags_line) if x), # 4: CTA/link then blank before tags
+        "\n\n".join(x for x in (body, call, link_line, "\n".join(fixed_tags)) if x), # 5: hashtags each line
     ]
     style_index = random.randrange(len(styles))
-    caption = "\n".join(x.strip() for x in styles[style_index] if x and x.strip())
+    caption = styles[style_index].strip()
     log(f"caption layout style: {style_index + 1}/5")
 
     # Keep within Bluesky's limit; preserve CTA/link/tags as much as possible.
