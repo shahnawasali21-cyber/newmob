@@ -742,7 +742,8 @@ def post_one(item, idx):
     add_link = bool(link_url) and random.random() < cfg["LINK_PERCENTAGE"] / 100.0
     caption = build_caption(item["caption"], item.get("hashtags", ""), link_url if add_link else "", item.get("cta", ""))
     log("Credentials/profile link included" if add_link else "Credentials/profile link omitted", f"(LINK_PERCENTAGE={cfg['LINK_PERCENTAGE']}%)")
-    log("caption:", repr(caption[:120]))
+    log("caption source:", item.get("caption_source", "PostPlan fallback"))
+    log("caption:", repr(caption[:350]))
     src = ops.post_download(item)
     push_media(prep_video(src) if kind == "video" else prep_image(src), kind)
     fname = posixpath.basename(PHONE[kind])
