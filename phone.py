@@ -618,42 +618,47 @@ def norm_tags(raw):
 
 
 def build_caption(text, tags_raw, link_url="", cta=""):
-    """Build caption using one of five randomly selected spacing/layout styles."""
-    body, call, link = ascii_clean(text), ascii_clean(cta), (link_url or "").strip()
+    """Random layout; keep the complete link intact and fit body text around it."""
+    body, call = ascii_clean(text), ascii_clean(cta)
+    full_link = (link_url or "").strip()
+    # Show URLs without the scheme as requested, but retain the entire host/path/query.
+    display_link = re.sub(r"^https?://", "", full_link, flags=re.I)
     fixed_tags = ["#amateur", "#finnish", "#redhead", "#smalltits"]
-    marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
+    marker = r"(?i)\\[(?:your\\s+)?link\\]|\\{(?:your\\s+)?link\\}"
 
-    if link:
-        call = re.sub(marker, lambda _: link, call)
-        body = re.sub(marker, lambda _: link, body)
+    if display_link:
+        call = re.sub(marker, lambda _: display_link, call)
+        body = re.sub(marker, lambda _: display_link, body)
     else:
         call = re.sub(marker, "", call)
         body = re.sub(marker, "", body)
 
-    # Avoid printing the same URL twice; keep it as a separate component for layout.
-    link_line = link if link and link not in call and link not in body else ""
+    # Don't duplicate a link already included in caption or CTA.
+    link_line = display_link if display_link and display_link not in call and display_link not in body else ""
     tags_line = " ".join(fixed_tags)
     cta_link = call + (" " + link_line if link_line else "")
     pieces = [x for x in (body, call, link_line, tags_line) if x and x.strip()]
     styles = [
-        "\n".join(pieces),                                      # 1: each section on its own line
-        "\n".join(x for x in (body, cta_link, tags_line) if x), # 2: CTA + link together
-        "\n\n".join(pieces),                                # 3: extra blank-line spacing
-        body + "\n" + cta_link + "\n\n" + tags_line, # 4: CTA/link then blank before tags
-        "\n\n".join(x for x in (body, call, link_line, "\n".join(fixed_tags)) if x), # 5: hashtags each line
+        "\\n".join(pieces),
+        "\\n".join(x for x in (body, cta_link, tags_line) if x),
+        "\\n\\n".join(pieces),
+        "\\n".join(x for x in (body, cta_link) if x) + "\\n\\n" + tags_line,
+        "\\n\\n".join(x for x in (body, call, link_line, "\\n".join(fixed_tags)) if x),
     ]
     style_index = random.randrange(len(styles))
     caption = styles[style_index].strip()
     log(f"caption layout style: {style_index + 1}/5")
 
-    # Keep within Bluesky's limit; preserve CTA/link/tags as much as possible.
+    # URL + CTA + required tags are never shortened. Trim only the main caption body.
+    suffix = "\\n".join(x for x in (call, link_line, tags_line) if x)
     if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
-        suffix = "\n".join(x for x in (call, link_line, tags_line) if x)
-        room = max(0, LIMIT - graphemes(suffix) - (1 if body and suffix else 0))
+        reserved = graphemes(suffix) + (1 if body and suffix else 0)
+        room = max(0, LIMIT - reserved)
         body = trim_graphemes(body, room)
-        caption = "\n".join(x for x in (body, call, link_line, tags_line) if x and x.strip())
-        if graphemes(caption) > LIMIT:
-            caption = trim_graphemes(caption, LIMIT)
+        caption = "\\n".join(x for x in (body, call, link_line, tags_line) if x and x.strip())
+    if graphemes(caption) > LIMIT or len(caption.encode("utf-8")) > 3000:
+        # Better to fail visibly than silently cut the user's complete URL or CTA.
+        raise ValueError("Caption exceeds Bluesky's 300-grapheme/3000-byte limit even with body trimmed; shorten CTA/tags or use a shorter source URL.")
     return caption
 
 def ffmpeg(args, timeout):
