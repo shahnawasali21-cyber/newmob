@@ -700,13 +700,14 @@ def trim_words(s, max_count):
     return prefix[:cut].rstrip(" ,;:-") if cut > 0 else ""
 
 
-def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
-    """Build the entire caption offline, in the requested exact layout, before UI/media work.
+def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100,
+                  caption_max_chars=180, cta_max_chars=65, hashtag_max_chars=80,
+                  link_max_chars=80, total_limit=300):
+    """Build a Bluesky-safe caption offline with configurable component budgets and six layouts.
 
-    Layout: description + one newline + CTA and link on the SAME line +
-    one newline + hashtags (one per line). Never add blank spacer lines.
-    Enforce Bluesky's 300 grapheme limit; keep the link/CTA intact and trim
-    description by whole words first, then drop whole hashtags only as needed.
+    The full link is mandatory and never truncated. CTA and description are shortened
+    only at word boundaries; hashtags are kept as complete tokens. Layout 6 places
+    caption first, hashtags next, then CTA + full link last.
     """
     body, call = ascii_clean(text), ascii_clean(cta)
     full_link = (link_url or "").strip()
@@ -719,64 +720,92 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
         body = body.replace(full_link, "").replace(display_link, "").strip()
         call = call.replace(full_link, "").replace(display_link, "").strip()
 
+    total_limit = max(1, min(300, int(total_limit or 300)))
+    caption_max_chars = max(0, min(300, int(caption_max_chars or 180)))
+    cta_max_chars = max(0, min(300, int(cta_max_chars or 65)))
+    hashtag_max_chars = max(0, min(300, int(hashtag_max_chars or 80)))
+    link_max_chars = max(0, min(300, int(link_max_chars or 80)))
+
+    # Full URL/link remains intact. Report a too-small configured budget instead of
+    # silently cutting the URL or creating a caption that Bluesky will reject.
+    if display_link and graphemes(display_link) > link_max_chars:
+        log(f"WARNING: full link is {graphemes(display_link)} graphemes, above LINK_MAX_CHARS={link_max_chars}; link will be preserved in full")
+
+    if graphemes(body) > caption_max_chars:
+        body = trim_words(body, caption_max_chars) or trim_graphemes(body, caption_max_chars)
+    if graphemes(call) > cta_max_chars:
+        call = trim_words(call, cta_max_chars) or trim_graphemes(call, cta_max_chars)
+
     tags = norm_tags(tags_raw)
     pct = max(0, min(100, int(hashtag_percent)))
-    include_tags = bool(tags) and random.random() < pct / 100.0
-    if not include_tags:
+    if not tags or random.random() >= pct / 100.0:
         tags = []
 
-    # Five distinct layouts, rendered offline before the app composer opens.
-    # CTA+link are always a single line; tags stay separated after a blank line.
-    style_index = random.randrange(5)
-    cta_link = " ".join(x for x in (call, display_link) if x).strip()
-    def render(desc, selected_tags):
+    # Respect a configurable hashtag block budget without cutting individual tags.
+    while tags and graphemes("\n".join(tags)) > hashtag_max_chars:
+        tags.pop()
+
+    style_index = random.randrange(6)
+
+    def render(desc, selected_tags, cta_text):
         desc = desc.strip()
-        tag_block = "\n\n" + "\n".join(selected_tags) if selected_tags else ""
-        if style_index == 0:  # Style 1: description then CTA/link
-            main = "\n".join(x for x in (desc, cta_link) if x)
-        elif style_index == 1:  # Style 2: break description at first sentence boundary
+        tag_block = "\n".join(selected_tags) if selected_tags else ""
+        tail = " ".join(x for x in (cta_text, display_link) if x).strip()
+        if style_index == 0:  # Caption, CTA + link, then tags
+            main = "\n".join(x for x in (desc, tail) if x)
+            return main + ("\n\n" + tag_block if tag_block else "")
+        if style_index == 1:  # Split at first sentence, CTA + link, tags
             sentences = re.split(r"(?<=[.!?…])\s+", desc, maxsplit=1)
-            desc_layout = "\n".join(x.strip() for x in sentences if x.strip())
-            main = "\n".join(x for x in (desc_layout, cta_link) if x)
-        elif style_index == 2:  # Style 3: CTA/link appended to description line
-            main = (desc + (" " if desc and cta_link else "") + cta_link).strip()
-        elif style_index == 3:  # Style 4: CTA/link before description
-            main = "\n".join(x for x in (cta_link, desc) if x)
-        else:  # Style 5: description and CTA/link as separate compact lines
-            main = "\n".join(x for x in (desc, cta_link) if x)
-        return main + tag_block
+            main = "\n".join(x.strip() for x in sentences if x.strip())
+            main = "\n".join(x for x in (main, tail) if x)
+            return main + ("\n\n" + tag_block if tag_block else "")
+        if style_index == 2:  # CTA/link appended on the caption line
+            main = (desc + (" " if desc and tail else "") + tail).strip()
+            return main + ("\n\n" + tag_block if tag_block else "")
+        if style_index == 3:  # CTA/link first, caption second
+            main = "\n".join(x for x in (tail, desc) if x)
+            return main + ("\n\n" + tag_block if tag_block else "")
+        if style_index == 4:  # Caption, tags, CTA + link
+            return "\n".join(x for x in (desc, tag_block, tail) if x)
+        # Layout 6 requested: caption first, hashtags below, CTA + full link last.
+        return "\n\n".join(x for x in (desc, tag_block, tail) if x)
 
     def fits(value):
-        return graphemes(value) <= LIMIT and len(value.encode("utf-8")) <= 3000
+        return graphemes(value) <= total_limit and len(value.encode("utf-8")) <= 3000
 
-    log(f"caption build offline: desc={graphemes(body)} graphemes, CTA={len(call)} chars, link={len(display_link)} chars, tags={len(tags)}, hashtag_percent={pct}")
-    log(f"caption random layout selected: Style {style_index + 1}/5")
-    caption = render(body, tags)
-    log(f"caption assembled (description / CTA+link same-line / hashtags): {graphemes(caption)} of {LIMIT} graphemes; fits={fits(caption)}")
+    log(f"caption offline: description={graphemes(body)}, CTA={graphemes(call)}, link={graphemes(display_link)}, tags={len(tags)}; limits caption={caption_max_chars}, CTA={cta_max_chars}, hashtags={hashtag_max_chars}, total={total_limit}")
+    log(f"caption random layout selected: Style {style_index + 1}/6")
+    caption = render(body, tags, call)
 
-    # Keep all configured hashtags: shorten description first to fit the 300 limit.
-    trims = 0
+    # Preserve complete link and hashtags first. If the combination cannot fit,
+    # shorten CTA by whole words, then description by whole words, then remove
+    # only excess complete hashtags. Never discard every tag as the first response.
+    while call and not fits(caption):
+        shorter = trim_words(call, max(0, graphemes(call) - 8))
+        if not shorter or shorter == call:
+            call = ""
+        else:
+            call = shorter
+        caption = render(body, tags, call)
+
     while body and not fits(caption):
-        shortened = re.sub(r"\s+\\S+$", "", body).rstrip()
-        if shortened == body:
-            shortened = trim_words(body, max(0, graphemes(body) - 20))
-        body = shortened
-        trims += 1
-        caption = render(body, tags)
-        if trims % 20 == 0:
-            log(f"caption limit recovery: {trims} whole-word trims, description now {graphemes(body)} graphemes")
-    # Drop whole hashtags only if the caption still cannot fit after description is empty.
+        shorter = trim_words(body, max(0, graphemes(body) - 10))
+        if not shorter or shorter == body:
+            body = ""
+        else:
+            body = shorter
+        caption = render(body, tags, call)
+
     removed_tags = 0
     while tags and not fits(caption):
         tags.pop()
         removed_tags += 1
-        caption = render(body, tags)
+        caption = render(body, tags, call)
     if removed_tags:
-        log(f"caption limit: dropped {removed_tags} whole hashtag(s) only after description exhausted; retained {len(tags)}")
+        log(f"caption fit: removed {removed_tags} whole hashtag(s); retained {len(tags)}")
     if not fits(caption):
-        raise ValueError(f"CTA+full link exceed Bluesky 300-character limit even without description/hashtags ({graphemes(caption)} graphemes)")
-
-    log(f"caption final: {graphemes(caption)}/{LIMIT} graphemes, {len(caption.encode('utf-8'))} bytes, style=description then CTA+link same line then hashtags")
+        raise ValueError(f"Full link and remaining required caption components exceed Bluesky {total_limit}-grapheme limit ({graphemes(caption)} graphemes). Link preserved; check CTA/link settings.")
+    log(f"caption final: {graphemes(caption)}/{total_limit} graphemes, {len(caption.encode('utf-8'))} bytes, layout={style_index + 1}/6")
     log("caption preview:", repr(caption))
     os.makedirs("screenshots", exist_ok=True)
     with open("screenshots/caption_preview.txt", "w", encoding="utf-8") as f:
@@ -882,7 +911,7 @@ def post_one(item, idx):
     log(f"[{idx}] settings loaded; building caption")
     link_url = item.get("link_url", "").strip()
     add_link = bool(link_url) and random.random() < cfg["LINK_PERCENTAGE"] / 100.0
-    caption = build_caption(item["caption"], item.get("hashtags", ""), link_url if add_link else "", item.get("cta", ""), cfg["HASHTAG_POST_PERCENTAGE"])
+    caption = build_caption(item["caption"], item.get("hashtags", ""), link_url if add_link else "", item.get("cta", ""), cfg["HASHTAG_POST_PERCENTAGE"], cfg.get("CAPTION_MAX_CHARS", 180), cfg.get("CTA_MAX_CHARS", 65), cfg.get("HASHTAG_MAX_CHARS", 80), cfg.get("LINK_MAX_CHARS", 80), cfg.get("CAPTION_TOTAL_LIMIT", 300))
     log("Credentials/profile link included" if add_link else "Credentials/profile link omitted", f"(LINK_PERCENTAGE={cfg['LINK_PERCENTAGE']}%)")
     log("caption source:", item.get("caption_source", "PostPlan fallback"))
     log("hashtags source:", item.get("hashtags_source", "Settings selection"), "| tags:", item.get("hashtags", ""))
