@@ -702,17 +702,17 @@ def trim_words(s, max_count):
 
 def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100,
                   cta_max_chars=65, hashtag_max_chars=300, total_limit=300):
-    """Build a Bluesky-safe caption offline with configurable component budgets and six layouts.
+    """Build a readable post first; keep CTA and the complete link, add only useful tags.
 
-    The full link is mandatory and never truncated. CTA and description are shortened
-    only at word boundaries; hashtags are kept as complete tokens. Layout 6 places
-    caption first, hashtags next, then CTA + full link last.
+    Priority: meaningful source caption > CTA > complete link > hashtags.
+    Keep the caption + CTA + link intact whenever possible; hashtags are the
+    first component reduced when the Bluesky 300-grapheme cap is approached.
     """
     body, call = ascii_clean(text), ascii_clean(cta)
     full_link = (link_url or "").strip()
     display_link = re.sub(r"^https?://", "", full_link, flags=re.I)
 
-    marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
+    marker = r"(?i)\\[(?:your\\s+)?link\\]|\\{(?:your\\s+)?link\\}"
     body = re.sub(marker, lambda _: display_link, body) if display_link else re.sub(marker, "", body)
     call = re.sub(marker, lambda _: display_link, call) if display_link else re.sub(marker, "", call)
     if display_link:
@@ -721,85 +721,74 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100,
 
     total_limit = max(1, min(300, int(total_limit or 300)))
     cta_max_chars = max(0, min(300, int(cta_max_chars or 65)))
-    hashtag_max_chars = max(0, min(300, int(hashtag_max_chars or 80)))
-
-    # Randomly vary description length per post (140–180 graphemes).
-    caption_max_chars = random.randint(140, 180)
-    if graphemes(body) > caption_max_chars:
-        body = trim_words(body, caption_max_chars) or trim_graphemes(body, caption_max_chars)
     if graphemes(call) > cta_max_chars:
         call = trim_words(call, cta_max_chars) or trim_graphemes(call, cta_max_chars)
 
-    tags = norm_tags(tags_raw)
+    # A link post should have an actionable CTA even if the source description
+    # contains no CTA line. Keep it short so the description gets priority.
+    if display_link and not call:
+        call = "Want to see more? Check it out:"
+
+    # Extract and deduplicate tags before calculating the caption budget.
+    tags = norm_tags(tags_raw)[:15]
     pct = max(0, min(100, int(hashtag_percent)))
     if not tags or random.random() >= pct / 100.0:
         tags = []
 
-    # Respect a configurable hashtag block budget without cutting individual tags.
-    while tags and graphemes("\n".join(tags)) > hashtag_max_chars:
-        tags.pop()
-
-    style_index = random.randrange(6)
-
-    def render(desc, selected_tags, cta_text):
-        desc = desc.strip()
-        tag_block = "\n".join(selected_tags) if selected_tags else ""
-        tail = " ".join(x for x in (cta_text, display_link) if x).strip()
-        if style_index == 0:  # Caption, CTA + link, then tags
-            main = "\n".join(x for x in (desc, tail) if x)
-            return main + ("\n\n" + tag_block if tag_block else "")
-        if style_index == 1:  # Split at first sentence, CTA + link, tags
-            sentences = re.split(r"(?<=[.!?…])\s+", desc, maxsplit=1)
-            main = "\n".join(x.strip() for x in sentences if x.strip())
-            main = "\n".join(x for x in (main, tail) if x)
-            return main + ("\n\n" + tag_block if tag_block else "")
-        if style_index == 2:  # CTA/link appended on the caption line
-            main = (desc + (" " if desc and tail else "") + tail).strip()
-            return main + ("\n\n" + tag_block if tag_block else "")
-        if style_index == 3:  # CTA/link first, caption second
-            main = "\n".join(x for x in (tail, desc) if x)
-            return main + ("\n\n" + tag_block if tag_block else "")
-        if style_index == 4:  # Caption, tags, CTA + link
-            return "\n".join(x for x in (desc, tag_block, tail) if x)
-        # Layout 6 requested: caption first, hashtags below, CTA + full link last.
-        return "\n\n".join(x for x in (desc, tag_block, tail) if x)
+    def render(desc, selected_tags):
+        pieces = []
+        if desc:
+            pieces.append(desc.strip())
+        if call:
+            pieces.append(call.strip())
+        if display_link:
+            pieces.append(display_link)
+        main = "\\n\\n".join(pieces)
+        tag_block = " ".join(selected_tags)
+        return main + ("\\n\\n" + tag_block if tag_block else "")
 
     def fits(value):
         return graphemes(value) <= total_limit and len(value.encode("utf-8")) <= 3000
 
-    log(f"caption offline: description={graphemes(body)}, random description target={caption_max_chars}, CTA={graphemes(call)}, link={graphemes(display_link)}, tags={len(tags)}; hashtag budget={hashtag_max_chars}, total Bluesky cap={total_limit}")
-    log(f"caption random layout selected: Style {style_index + 1}/6")
-    caption = render(body, tags, call)
-
-    # Preserve complete link and hashtags first. If the combination cannot fit,
-    # shorten CTA by whole words, then description by whole words, then remove
-    # only excess complete hashtags. Never discard every tag as the first response.
-    while call and not fits(caption):
-        shorter = trim_words(call, max(0, graphemes(call) - 8))
-        if not shorter or shorter == call:
-            call = ""
-        else:
-            call = shorter
-        caption = render(body, tags, call)
-
-    while body and not fits(caption):
-        shorter = trim_words(body, max(0, graphemes(body) - 10))
-        if not shorter or shorter == body:
-            body = ""
-        else:
-            body = shorter
-        caption = render(body, tags, call)
-
+    # First keep the complete meaning, CTA and link. Reduce tags one-by-one
+    # (up to 15, ideally 7–15) before ever shortening the actual caption.
+    caption = render(body, tags)
     removed_tags = 0
     while tags and not fits(caption):
         tags.pop()
         removed_tags += 1
-        caption = render(body, tags, call)
+        caption = render(body, tags)
     if removed_tags:
-        log(f"caption fit: removed {removed_tags} whole hashtag(s); retained {len(tags)}")
+        log(f"caption budget: dropped {removed_tags} hashtags first; retained {len(tags)}")
+
+    # If the caption/CTA/link alone is too long, shorten the description at
+    # whole-word boundaries while preserving CTA and URL. Never trim the URL.
+    while body and not fits(caption):
+        shorter = trim_words(body, max(0, graphemes(body) - 8))
+        if not shorter or shorter == body:
+            body = ""
+        else:
+            body = shorter
+        caption = render(body, tags)
+
+    # Keep tags only if there's room after all required text. Add back a few
+    # relevant complete tags in source order, never an enormous hashtag wall.
+    if fits(caption) and len(tags) < 7:
+        all_tags = norm_tags(tags_raw)[:15]
+        for tag in all_tags:
+            if tag in tags:
+                continue
+            candidate_tags = tags + [tag]
+            candidate = render(body, candidate_tags)
+            if fits(candidate):
+                tags = candidate_tags
+                caption = candidate
+            if len(tags) >= 15:
+                break
+
     if not fits(caption):
-        raise ValueError(f"Full link and remaining required caption components exceed Bluesky {total_limit}-grapheme limit ({graphemes(caption)} graphemes). Link preserved; check CTA/link settings.")
-    log(f"caption final: {graphemes(caption)}/{total_limit} graphemes, {len(caption.encode('utf-8'))} bytes, layout={style_index + 1}/6")
+        raise ValueError(f"Caption plus CTA and full link exceed Bluesky {total_limit}-grapheme limit; URL was not truncated.")
+    log(f"caption final: body={graphemes(body)}, CTA={graphemes(call)}, link={graphemes(display_link)}, tags={len(tags)}, total={graphemes(caption)}/{total_limit} graphemes, {len(caption.encode('utf-8'))} bytes")
     log("caption preview:", repr(caption))
     os.makedirs("screenshots", exist_ok=True)
     with open("screenshots/caption_preview.txt", "w", encoding="utf-8") as f:
