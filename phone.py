@@ -735,7 +735,7 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
         if style_index == 0:  # Style 1: description then CTA/link
             main = "\n".join(x for x in (desc, cta_link) if x)
         elif style_index == 1:  # Style 2: break description at first sentence boundary
-            sentences = re.split(r"(?<=[.!?…])\\s+", desc, maxsplit=1)
+            sentences = re.split(r"(?<=[.!?…])\s+", desc, maxsplit=1)
             desc_layout = "\n".join(x.strip() for x in sentences if x.strip())
             main = "\n".join(x for x in (desc_layout, cta_link) if x)
         elif style_index == 2:  # Style 3: CTA/link appended to description line
@@ -757,7 +757,7 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
     # Keep all configured hashtags: shorten description first to fit the 300 limit.
     trims = 0
     while body and not fits(caption):
-        shortened = re.sub(r"\\s+\\S+$", "", body).rstrip()
+        shortened = re.sub(r"\s+\\S+$", "", body).rstrip()
         if shortened == body:
             shortened = trim_words(body, max(0, graphemes(body) - 20))
         body = shortened
