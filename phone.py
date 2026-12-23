@@ -718,6 +718,7 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
         body = body.replace(full_link, "").replace(display_link, "").strip()
         call = call.replace(full_link, "").replace(display_link, "").strip()
 
+    log(f"caption input sizes: description={len(body)} chars/{graphemes(body)} graphemes, CTA={len(call)} chars, tags={len(norm_tags(tags_raw))}, link={bool(display_link)}")
     style_index = random.randrange(5)
 
     def render(desc, cta_text, tags):
@@ -748,7 +749,9 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
     def fits(value):
         return graphemes(value) <= LIMIT and len(value.encode("utf-8")) <= 3000
 
+    log(f"caption style selected: {style_index + 1}/5; starting length check")
     caption = render(body, call, all_tags)
+    log(f"caption initial size: {graphemes(caption)} graphemes/{len(caption.encode('utf-8'))} bytes; within limit={fits(caption)}")
     while all_tags and not fits(caption):
         all_tags.pop()
         caption = render(body, call, all_tags)
@@ -760,13 +763,25 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
         caption = render(body, call, all_tags)
     if not fits(caption):
         # Remove trailing complete words until both grapheme and UTF-8 byte limits fit.
-        # This avoids dangling letters and also handles emoji/multibyte text correctly.
+        # NOTE: use real regex whitespace tokens (\\s), not literal backslash-s.
+        # The previous double-escaped pattern could leave body unchanged and loop forever.
+        trim_steps = 0
+        previous_body = body
         while body and not fits(caption):
-            body = re.sub(r"\\s+\\S+$", "", body).rstrip()
+            trim_steps += 1
+            body = re.sub(r"\s+\S+$", "", body).rstrip()
+            if body == previous_body:
+                # Defensive progress guarantee: trim a bounded chunk if regex unexpectedly
+                # cannot shorten the source, and report the input dimensions in the logs.
+                body = trim_words(body, max(0, graphemes(body) - 25))
+            previous_body = body
+            if trim_steps % 25 == 0:
+                log(f"caption length recovery: removed {trim_steps} words; body={graphemes(body)} graphemes")
             if not body and not fits(caption):
                 caption = render("", "", all_tags)
                 break
             caption = render(body, "", all_tags)
+        log(f"caption limit recovery finished after {trim_steps} trims; fits={fits(caption)}")
     if not fits(caption):
         while all_tags and not fits(caption):
             all_tags.pop()
