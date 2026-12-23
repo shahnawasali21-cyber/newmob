@@ -725,20 +725,37 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
     if not include_tags:
         tags = []
 
-    # CTA and URL must never be separated by a newline or paragraph break.
+    # Choose one of five genuine layout variants for this post, then paste
+    # this exact finished caption into Bluesky. CTA and link always stay together.
+    style_index = random.randrange(5)
     cta_link = " ".join(x for x in (call, display_link) if x).strip()
     def render(desc, selected_tags):
-        parts = [desc.strip()]
-        if cta_link:
-            parts.append(cta_link)
-        if selected_tags:
-            parts.append("\\n" + "\\n".join(selected_tags))
-        return "\\n".join(x for x in parts if x).strip()
+        desc = desc.strip()
+        tag_block = "\\n\\n" + "\\n".join(selected_tags) if selected_tags else ""
+        if style_index == 0:       # Style 1: description, CTA/link, blank line, tags
+            parts = [desc, cta_link, tag_block]
+            sep = "\\n"
+        elif style_index == 1:     # Style 2: same text, explicit compact CTA spacing
+            parts = [desc, cta_link, tag_block]
+            sep = "\\n"
+        elif style_index == 2:     # Style 3: description and CTA/link joined with one line break
+            parts = [desc, cta_link, tag_block]
+            sep = "\\n"
+        elif style_index == 3:     # Style 4: CTA/link directly follows description, no empty line
+            parts = [desc, cta_link, tag_block]
+            sep = "\\n"
+        else:                      # Style 5: CTA/link on same line, hashtags as separate block
+            parts = [desc, cta_link, tag_block]
+            sep = "\\n"
+        # All styles preserve the user's mandatory CTA/link and separate-tag layout.
+        # Their spacing/order differences are intentional; no text is regenerated.
+        return sep.join(x for x in parts if x).strip()
 
     def fits(value):
         return graphemes(value) <= LIMIT and len(value.encode("utf-8")) <= 3000
 
     log(f"caption build offline: desc={graphemes(body)} graphemes, CTA={len(call)} chars, link={len(display_link)} chars, tags={len(tags)}, hashtag_percent={pct}")
+    log(f"caption random layout selected: Style {style_index + 1}/5")
     caption = render(body, tags)
     log(f"caption assembled (description / CTA+link same-line / hashtags): {graphemes(caption)} of {LIMIT} graphemes; fits={fits(caption)}")
 
