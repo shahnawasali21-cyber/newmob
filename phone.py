@@ -725,31 +725,26 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
     if not include_tags:
         tags = []
 
-    # Choose one of five genuine layout variants for this post, then paste
-    # this exact finished caption into Bluesky. CTA and link always stay together.
+    # Five distinct layouts, rendered offline before the app composer opens.
+    # CTA+link are always a single line; tags stay separated after a blank line.
     style_index = random.randrange(5)
     cta_link = " ".join(x for x in (call, display_link) if x).strip()
     def render(desc, selected_tags):
         desc = desc.strip()
-        tag_block = "\\n\\n" + "\\n".join(selected_tags) if selected_tags else ""
-        if style_index == 0:       # Style 1: description, CTA/link, blank line, tags
-            parts = [desc, cta_link, tag_block]
-            sep = "\\n"
-        elif style_index == 1:     # Style 2: same text, explicit compact CTA spacing
-            parts = [desc, cta_link, tag_block]
-            sep = "\\n"
-        elif style_index == 2:     # Style 3: description and CTA/link joined with one line break
-            parts = [desc, cta_link, tag_block]
-            sep = "\\n"
-        elif style_index == 3:     # Style 4: CTA/link directly follows description, no empty line
-            parts = [desc, cta_link, tag_block]
-            sep = "\\n"
-        else:                      # Style 5: CTA/link on same line, hashtags as separate block
-            parts = [desc, cta_link, tag_block]
-            sep = "\\n"
-        # All styles preserve the user's mandatory CTA/link and separate-tag layout.
-        # Their spacing/order differences are intentional; no text is regenerated.
-        return sep.join(x for x in parts if x).strip()
+        tag_block = "\n\n" + "\n".join(selected_tags) if selected_tags else ""
+        if style_index == 0:  # Style 1: description then CTA/link
+            main = "\n".join(x for x in (desc, cta_link) if x)
+        elif style_index == 1:  # Style 2: break description at first sentence boundary
+            sentences = re.split(r"(?<=[.!?…])\\s+", desc, maxsplit=1)
+            desc_layout = "\n".join(x.strip() for x in sentences if x.strip())
+            main = "\n".join(x for x in (desc_layout, cta_link) if x)
+        elif style_index == 2:  # Style 3: CTA/link appended to description line
+            main = (desc + (" " if desc and cta_link else "") + cta_link).strip()
+        elif style_index == 3:  # Style 4: CTA/link before description
+            main = "\n".join(x for x in (cta_link, desc) if x)
+        else:  # Style 5: description and CTA/link as separate compact lines
+            main = "\n".join(x for x in (desc, cta_link) if x)
+        return main + tag_block
 
     def fits(value):
         return graphemes(value) <= LIMIT and len(value.encode("utf-8")) <= 3000
@@ -759,20 +754,10 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
     caption = render(body, tags)
     log(f"caption assembled (description / CTA+link same-line / hashtags): {graphemes(caption)} of {LIMIT} graphemes; fits={fits(caption)}")
 
-    # Keep the CTA and full link intact. Remove complete hashtag tokens from the
-    # end only if their combined size makes the caption exceed 300.
-    removed_tags = 0
-    while tags and not fits(caption):
-        tags.pop()
-        removed_tags += 1
-        caption = render(body, tags)
-    if removed_tags:
-        log(f"caption limit: dropped {removed_tags} whole hashtag(s); retained {len(tags)}")
-
-    # Shorten description at word boundaries; never mutate CTA/link/hashtags.
+    # Keep all configured hashtags: shorten description first to fit the 300 limit.
     trims = 0
     while body and not fits(caption):
-        shortened = re.sub(r"\s+\S+$", "", body).rstrip()
+        shortened = re.sub(r"\\s+\\S+$", "", body).rstrip()
         if shortened == body:
             shortened = trim_words(body, max(0, graphemes(body) - 20))
         body = shortened
@@ -780,6 +765,14 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
         caption = render(body, tags)
         if trims % 20 == 0:
             log(f"caption limit recovery: {trims} whole-word trims, description now {graphemes(body)} graphemes")
+    # Drop whole hashtags only if the caption still cannot fit after description is empty.
+    removed_tags = 0
+    while tags and not fits(caption):
+        tags.pop()
+        removed_tags += 1
+        caption = render(body, tags)
+    if removed_tags:
+        log(f"caption limit: dropped {removed_tags} whole hashtag(s) only after description exhausted; retained {len(tags)}")
     if not fits(caption):
         raise ValueError(f"CTA+full link exceed Bluesky 300-character limit even without description/hashtags ({graphemes(caption)} graphemes)")
 
