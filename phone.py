@@ -723,26 +723,26 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
     def render(desc, cta_text, tags):
         # Match the five requested preview layouts exactly; the final string is
         # pasted into Bluesky as-is (no later reformatting).
-        tags_inline, tags_vertical = " ".join(tags), "\\n".join(tags)
+        tags_inline, tags_vertical = " ".join(tags), "\n".join(tags)
         cta_link = (cta_text + (" " if cta_text and display_link else "") + display_link).strip()
         parts = []
         if style_index == 0:       # Style 1: separated CTA and link, paragraph spacing
             parts = [desc, cta_text, display_link, tags_inline]
-            sep = "\\n\\n"
+            sep = "\n\n"
         elif style_index == 1:     # Style 2: CTA + link on same line
             parts = [desc, cta_link, tags_inline]
-            sep = "\\n\\n"
+            sep = "\n\n"
         elif style_index == 2:     # Style 3: compact lines, CTA then link
             parts = [desc, cta_text, display_link, tags_inline]
-            sep = "\\n"
+            sep = "\n"
             if tags_inline: parts[-1] = tags_inline
-            return "\\n".join(x for x in parts if x).replace("\\n" + tags_inline, "\\n\\n" + tags_inline).strip()
+            return "\n".join(x for x in parts if x).replace("\n" + tags_inline, "\n\n" + tags_inline).strip()
         elif style_index == 3:     # Style 4: compact description, CTA + link together
             parts = [desc, cta_link, tags_inline]
-            sep = "\\n"
+            sep = "\n"
         else:                      # Style 5: link separate, hashtags one per line
             parts = [desc, cta_text, display_link, tags_vertical]
-            sep = "\\n\\n"
+            sep = "\n\n"
         return sep.join(x for x in parts if x).strip()
 
     def fits(value):
