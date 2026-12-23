@@ -582,6 +582,21 @@ def _caption_sentences(text):
     return [s for s in re.split(r"(?<=[.!?])\s+", _caption_clean(text)) if s]
 
 
+def _caption_short_sentence(description, max_chars=170):
+    """Choose one concise source sentence; never turn a description into a paragraph."""
+    clean = _caption_clean(description)
+    sentences = _caption_sentences(clean)
+    good = [x.strip() for x in sentences if len(x.strip()) >= 25]
+    sentence = random.choice(good or sentences or [clean])
+    sentence = sentence.strip(" \t\r\n")
+    if len(sentence) > max_chars:
+        sentence = trim_words(sentence, max_chars) or sentence[:max_chars].rsplit(" ", 1)[0]
+    sentence = sentence.strip(" ,;:-")
+    if sentence and sentence[-1] not in ".!?…":
+        sentence += "."
+    return sentence
+
+
 def _caption_split(description):
     text = _caption_clean(description)
     parts = re.split(r"(?<=[.!?;])\s+|\s+[—–-]\s+|\s*,\s+", text)
@@ -833,32 +848,29 @@ def description_caption(account, url_override=""):
     random.shuffle(preferred)
     entries = preferred + [e for e in entries if e not in preferred]
 
-    # Randomize CTA choice and exhaust full-description variants before repeating.
+    # Fixed caption structure: one short sentence, one CTA, then link and tags
+    # (assembled by phone.py). Keep sentence wording varied, but never post a paragraph.
     for entry in entries:
         desc, ctas = entry["caption"], entry["ctas"]
         if not desc:
             continue
-        options = _caption_options(desc, ctas, url) if url else [(desc, "")]
-        random.shuffle(options)
-        for body, cta in options:
-            for candidate in _caption_variations(body):
-                caption = candidate
-                if url:
-                    caption = CAPTION_LINK_MARKER.sub(lambda _: url, caption)
-                has_link = bool(url and url in caption)
-                full = caption if has_link or not cta else f"{caption}\n\n{cta}"
-                if not _caption_too_similar(full, used):
-                    return {"caption": caption.strip(), "cta": cta.strip(), "source": desc}
-    # If the duplicate-history filter exhausted all rewrites, don't silently post
-    # only the link/hashtags. Fall back to the actual selected description text.
+        body = _caption_short_sentence(desc, 170)
+        cta = _caption_complete_cta(ctas[0], url) if ctas else ("See what I'm hiding 😘" if url else "")
+        for candidate in _caption_variations(body):
+            caption = CAPTION_LINK_MARKER.sub(lambda _: url, candidate) if url else candidate
+            full = caption + (" " + cta if cta else "") + (" " + url if url else "")
+            if not _caption_too_similar(full, used):
+                return {"caption": caption.strip(), "cta": cta.strip(), "source": desc}
+
+    # History exhausted: retain the same one-sentence layout and real source wording.
     fallback = random.choice(entries)
     desc = fallback.get("caption", "").strip()
+    body = _caption_short_sentence(desc, 170)
     ctas = fallback.get("ctas", [])
-    if url:
-        desc = CAPTION_LINK_MARKER.sub(lambda _: url, desc)
-    cta = random.choice(ctas).strip() if ctas else ""
-    log("caption uniqueness fallback: using source description rather than blank caption")
-    return {"caption": desc, "cta": cta, "source": desc}
+    cta = _caption_complete_cta(ctas[0], url) if ctas else ("See what I'm hiding 😘" if url else "")
+    caption = CAPTION_LINK_MARKER.sub(lambda _: url, body) if url else body
+    log("caption uniqueness fallback: using one short source sentence in the fixed layout")
+    return {"caption": caption, "cta": cta, "source": desc}
 
 
 def reserve_caption(item):
