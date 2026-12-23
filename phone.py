@@ -701,8 +701,7 @@ def trim_words(s, max_count):
 
 
 def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100,
-                  caption_max_chars=180, cta_max_chars=65, hashtag_max_chars=80,
-                  link_max_chars=80, total_limit=300):
+                  cta_max_chars=65, hashtag_max_chars=300, total_limit=300):
     """Build a Bluesky-safe caption offline with configurable component budgets and six layouts.
 
     The full link is mandatory and never truncated. CTA and description are shortened
@@ -721,16 +720,11 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100,
         call = call.replace(full_link, "").replace(display_link, "").strip()
 
     total_limit = max(1, min(300, int(total_limit or 300)))
-    caption_max_chars = max(0, min(300, int(caption_max_chars or 180)))
     cta_max_chars = max(0, min(300, int(cta_max_chars or 65)))
     hashtag_max_chars = max(0, min(300, int(hashtag_max_chars or 80)))
-    link_max_chars = max(0, min(300, int(link_max_chars or 80)))
 
-    # Full URL/link remains intact. Report a too-small configured budget instead of
-    # silently cutting the URL or creating a caption that Bluesky will reject.
-    if display_link and graphemes(display_link) > link_max_chars:
-        log(f"WARNING: full link is {graphemes(display_link)} graphemes, above LINK_MAX_CHARS={link_max_chars}; link will be preserved in full")
-
+    # Randomly vary description length per post (140–180 graphemes).
+    caption_max_chars = random.randint(140, 180)
     if graphemes(body) > caption_max_chars:
         body = trim_words(body, caption_max_chars) or trim_graphemes(body, caption_max_chars)
     if graphemes(call) > cta_max_chars:
@@ -773,7 +767,7 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100,
     def fits(value):
         return graphemes(value) <= total_limit and len(value.encode("utf-8")) <= 3000
 
-    log(f"caption offline: description={graphemes(body)}, CTA={graphemes(call)}, link={graphemes(display_link)}, tags={len(tags)}; limits caption={caption_max_chars}, CTA={cta_max_chars}, hashtags={hashtag_max_chars}, total={total_limit}")
+    log(f"caption offline: description={graphemes(body)}, random description target={caption_max_chars}, CTA={graphemes(call)}, link={graphemes(display_link)}, tags={len(tags)}; hashtag budget={hashtag_max_chars}, total Bluesky cap={total_limit}")
     log(f"caption random layout selected: Style {style_index + 1}/6")
     caption = render(body, tags, call)
 
@@ -911,7 +905,7 @@ def post_one(item, idx):
     log(f"[{idx}] settings loaded; building caption")
     link_url = item.get("link_url", "").strip()
     add_link = bool(link_url) and random.random() < cfg["LINK_PERCENTAGE"] / 100.0
-    caption = build_caption(item["caption"], item.get("hashtags", ""), link_url if add_link else "", item.get("cta", ""), cfg["HASHTAG_POST_PERCENTAGE"], cfg.get("CAPTION_MAX_CHARS", 180), cfg.get("CTA_MAX_CHARS", 65), cfg.get("HASHTAG_MAX_CHARS", 80), cfg.get("LINK_MAX_CHARS", 80), cfg.get("CAPTION_TOTAL_LIMIT", 300))
+    caption = build_caption(item["caption"], item.get("hashtags", ""), link_url if add_link else "", item.get("cta", ""), cfg["HASHTAG_POST_PERCENTAGE"], 65, 300, 300)
     log("Credentials/profile link included" if add_link else "Credentials/profile link omitted", f"(LINK_PERCENTAGE={cfg['LINK_PERCENTAGE']}%)")
     log("caption source:", item.get("caption_source", "PostPlan fallback"))
     log("hashtags source:", item.get("hashtags_source", "Settings selection"), "| tags:", item.get("hashtags", ""))
