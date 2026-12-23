@@ -500,7 +500,7 @@ def _cell(vals, i, c):
 
 def is_open(status):
     s = canon(status)
-    return s in ("", "pending", "new", "todo") or (os.environ.get("RETRY_FAILED") == "true" and s == "failed")
+    return s in ("", "pending", "new", "todo", "ready", "not_posted_retry") or (os.environ.get("RETRY_FAILED") == "true" and s == "failed")
 
 
 
