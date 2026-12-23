@@ -656,14 +656,29 @@ def _caption_cta_styles(sentence, url):
     return list(dict.fromkeys(styles))
 
 
+def _caption_complete_cta(text, url=""):
+    """Turn common CTA fragments into a grammatical, actionable line without adding personal claims."""
+    text = _caption_clean(text)
+    if not text:
+        return ""
+    text = re.sub(r"(?i)^\s*so\s+(send|message|come|join)\b", r"So, \1", text)
+    text = re.sub(r"(?i)\bmessage me\b", "send me a message", text)
+    text = re.sub(r"(?i)\bwanna find out more\b", "Want to find out more", text)
+    text = text[0].upper() + text[1:] if text else text
+    if not re.search(r"[.!?…]$", text):
+        text += "!"
+    return text
+
+
 def _caption_options(desc, ctas, url):
     if ctas:
-        choices = [(desc, c) for c in ctas]
+        choices = [(desc, _caption_complete_cta(c, url)) for c in ctas]
     else:
         parts = _caption_sentences(desc)
         if len(parts) < 2:
-            return [(desc, url)]
-        choices = [(" ".join(parts[:i] + parts[i + 1:]), parts[i])
+            default_cta = "Want to know more? Take a look here: [link]" if url else "Want to chat? Send me a message."
+            return [(desc, _caption_complete_cta(default_cta, url))]
+        choices = [(" ".join(parts[:i] + parts[i + 1:]), _caption_complete_cta(parts[i], url))
                    for i in reversed(range(len(parts)))]
     styled = [(body, _caption_cta_styles(cta, url)) for body, cta in choices]
     return [(body, styles[i]) for i in range(max(len(s) for _, s in styled))
