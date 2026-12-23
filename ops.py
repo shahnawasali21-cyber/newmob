@@ -586,7 +586,7 @@ def _caption_split(description):
     return [p.strip(" .,!?:;—–-") for p in parts if p.strip(" .,!?:;—–-")]
 
 
-def _caption_variations(description, limit=500):
+def _caption_variations(description, limit=None):
     """Generate varied captions from the whole description, preserving its meaning/content."""
     text = _caption_clean(description)
     parts = _caption_split(text)
@@ -624,9 +624,9 @@ def _caption_variations(description, limit=500):
         for pattern, replacement in replacements:
             if re.search(pattern, base, re.I):
                 add(re.sub(pattern, replacement, base, count=1, flags=re.I))
-                if len(candidates) >= limit:
+                if limit is not None and len(candidates) >= limit:
                     break
-        if len(candidates) >= limit:
+        if limit is not None and len(candidates) >= limit:
             break
 
     # CTA-like ending moves and punctuation styles create additional unique full captions.
@@ -637,7 +637,7 @@ def _caption_variations(description, limit=500):
         if len(candidates) >= limit:
             break
     random.shuffle(candidates)
-    return candidates[:limit]
+    return candidates if limit is None else candidates[:limit]
 
 def _caption_cta_styles(sentence, url):
     if not CAPTION_LINK_MARKER.search(sentence):
@@ -820,7 +820,7 @@ def description_caption(account, url_override=""):
         options = _caption_options(desc, ctas, url) if url else [(desc, "")]
         random.shuffle(options)
         for body, cta in options:
-            for candidate in _caption_variations(body, 200):
+            for candidate in _caption_variations(body):
                 caption = candidate
                 if url:
                     caption = CAPTION_LINK_MARKER.sub(lambda _: url, caption)
