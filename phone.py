@@ -843,7 +843,9 @@ def media_attached(r, kind):
 
 def post_one(item, idx):
     kind = item["kind"]
+    log(f"[{idx}] loading posting settings")
     cfg = ops.load_settings()
+    log(f"[{idx}] settings loaded; building caption")
     link_url = item.get("link_url", "").strip()
     add_link = bool(link_url) and random.random() < cfg["LINK_PERCENTAGE"] / 100.0
     caption = build_caption(item["caption"], item.get("hashtags", ""), link_url if add_link else "", item.get("cta", ""), cfg["HASHTAG_POST_PERCENTAGE"])
@@ -851,8 +853,13 @@ def post_one(item, idx):
     log("caption source:", item.get("caption_source", "PostPlan fallback"))
     log("hashtags source:", item.get("hashtags_source", "Settings selection"), "| tags:", item.get("hashtags", ""))
     log("caption:", repr(caption[:350]))
+    log(f"[{idx}] locating and downloading media from Mega: {item['file_name']}")
     src = ops.post_download(item)
-    push_media(prep_video(src) if kind == "video" else prep_image(src), kind)
+    log(f"[{idx}] media downloaded ({os.path.getsize(src)} bytes); preparing {kind}")
+    prepared = prep_video(src) if kind == "video" else prep_image(src)
+    log(f"[{idx}] media prepared ({os.path.getsize(prepared)} bytes); pushing to emulator")
+    push_media(prepared, kind)
+    log(f"[{idx}] media pushed; opening Bluesky composer")
     fname = posixpath.basename(PHONE[kind])
     adb("shell", "am", "force-stop", PKG)
     launch(); time.sleep(6)
