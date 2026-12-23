@@ -582,7 +582,7 @@ def _caption_sentences(text):
     return [s for s in re.split(r"(?<=[.!?])\s+", _caption_clean(text)) if s]
 
 
-def _caption_short_sentence(description, max_chars=170):
+def _caption_short_sentence(description, max_chars=110):
     """Choose one concise source sentence; never turn a description into a paragraph."""
     clean = _caption_clean(description)
     sentences = _caption_sentences(clean)
@@ -855,7 +855,7 @@ def description_caption(account, url_override=""):
         if not desc:
             continue
         body = _caption_short_sentence(desc, 170)
-        cta = _caption_complete_cta(ctas[0], url) if ctas else ("See what I'm hiding 😘" if url else "")
+        cta = _caption_complete_cta(ctas[0], url) if ctas else ""
         for candidate in _caption_variations(body):
             caption = CAPTION_LINK_MARKER.sub(lambda _: url, candidate) if url else candidate
             full = caption + (" " + cta if cta else "") + (" " + url if url else "")
@@ -867,7 +867,7 @@ def description_caption(account, url_override=""):
     desc = fallback.get("caption", "").strip()
     body = _caption_short_sentence(desc, 170)
     ctas = fallback.get("ctas", [])
-    cta = _caption_complete_cta(ctas[0], url) if ctas else ("See what I'm hiding 😘" if url else "")
+    cta = _caption_complete_cta(ctas[0], url) if ctas else ""
     caption = CAPTION_LINK_MARKER.sub(lambda _: url, body) if url else body
     log("caption uniqueness fallback: using one short source sentence in the fixed layout")
     return {"caption": caption, "cta": cta, "source": desc}
