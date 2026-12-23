@@ -634,7 +634,7 @@ def _caption_variations(description, limit=None):
         add(base.rstrip(".!") + " ✨")
         add(base.rstrip(".!") + " 💖")
         add(base.rstrip(".!") + " 😉")
-        if len(candidates) >= limit:
+        if limit is not None and len(candidates) >= limit:
             break
     random.shuffle(candidates)
     return candidates if limit is None else candidates[:limit]
