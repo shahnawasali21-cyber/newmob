@@ -738,9 +738,9 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100,
     def render(desc, selected_tags):
         # Fixed layout: caption, blank line, hashtags, blank line, CTA then link.
         tag_block = " ".join(selected_tags)
-        cta_link = "\\n".join(part for part in (call.strip(), display_link) if part)
+        cta_link = "\n".join(part for part in (call.strip(), display_link) if part)
         sections = [part for part in (desc.strip(), tag_block, cta_link) if part]
-        return "\\n\\n".join(sections)
+        return "\n\n".join(sections)
 
     def fits(value):
         return graphemes(value) <= total_limit and len(value.encode("utf-8")) <= 3000
