@@ -146,6 +146,14 @@ def tap(n):
     adb("shell", "input", "tap", str(x), str(y))
 
 
+def type_text(value):
+    """Type login credentials using Android's input command; escape its special text tokens."""
+    value = str(value)
+    # adb shell input text interprets %s as a space; escape literal percent first.
+    value = value.replace("%", "%25").replace(" ", "%s")
+    adb("shell", "input", "text", value, timeout=30)
+
+
 def ensure_unicode_ime():
     """Install and activate ADBKeyboard, accounting for Android 16 IME list format."""
     apk = os.path.join(os.getcwd(), "ADBKeyboard.apk")
