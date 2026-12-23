@@ -13,7 +13,7 @@ Commands (all run from the repo root):
 
 Env: GSHEET_SA_JSON, SHEET_ID (optional), RCLONE_CONF, MEGA_APK_ZIP, MEGA_BACKUP_DIR, MEGA_POST_DIR, MEGA_DONE_DIR
 """
-import argparse, difflib, glob, io, itertools, json, os, posixpath, random, re, subprocess, sys, tempfile, time
+import argparse, difflib, glob, html, io, itertools, json, os, posixpath, random, re, subprocess, sys, tempfile, time, textwrap, unicodedata
 import urllib.error, urllib.parse, urllib.request, zipfile
 
 DEFAULT_SHEET_ID = "1x1NvDQnNeEnbG-UIuMoPJg0wV4eeZgV1OqhZyWSs9mM"
@@ -510,9 +510,71 @@ CAPTION_SIMILARITY = 0.82
 CAPTION_LINK_MARKER = re.compile(r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}")
 
 
-def _caption_clean(s):
-    return re.sub(r"\s+", " ", (s or "").strip())
+# Caption readability helpers adapted from the user's shorten.py.
+_CAPTION_EMOJI = r"[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]"
+_CAPTION_ONE_EMOJI = (
+    r"[\U0001F000-\U0001F3FA\U0001F400-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]"
+    r"[\U0001F3FB-\U0001F3FF\uFE0F]*"
+    r"(?:\u200D.[\U0001F3FB-\U0001F3FF\uFE0F]*)*"
+)
+_CAPTION_EMOJI_LIST = re.compile(
+    rf":\s*(?={_CAPTION_EMOJI})(.+?)(?=\s*[.!?]|\s+so\s+(?:send|message|come|join)\b|$)[.!?]?",
+    re.DOTALL,
+)
 
+
+def _caption_fix_grammar(text):
+    """Normalize HTML/fancy Unicode and repair recurring grammar/punctuation issues."""
+    text = unicodedata.normalize("NFKC", html.unescape(text or ""))
+    text = re.sub(r"(?<!\.)\.\.(?!\.)", "...", text)
+    text = re.sub(r"\s+(\.\.\.)", r"\1", text)
+    text = re.sub(r"(?i)\bwith dirty mind\b", "with a dirty mind", text)
+    text = re.sub(r"(?i)\bsex ?tape\b", "SEX TAPE", text)
+    text = re.sub(r"(?i)\bvip\b(?!\w)", "VIP", text)
+    text = re.sub(r"\bi\b", "I", text)
+    text = re.sub(r"(?i)\bim\b", "I’m", text)
+    text = re.sub(r"(?i)\blets be\b", "let’s be", text)
+    text = re.sub(r"(?<![,.!?])\s+but (?=I\b)", ", but ", text)
+    text = re.sub(r"(?<![.!?])\s+so (?=(?:send|message|come|join)\b)", ". So ", text, flags=re.I)
+    text = re.sub(r"\b(send me a message) and\b", r"\1, and", text, flags=re.I)
+    text = re.sub(r"(SEX TAPE)\s+(?=I[’']m\b)", r"\1!\n", text)
+    text = re.sub(r"(let’s be\s+friends)(?![.!?])", r"\1!", text, flags=re.I)
+    text = re.sub(r"(?<=[a-z,])[ \t]*\n[ \t]*(?=[a-z&])", " ", text)
+    return text
+
+
+def _caption_format_emoji_lists(text):
+    def repl(match):
+        items = " ".join(match.group(1).split())
+        items = re.sub(rf"\s*({_CAPTION_ONE_EMOJI})\s*", r"\n\1 ", items)
+        items = re.sub(rf"\s*\n({_CAPTION_ONE_EMOJI}) (?=&|and\b)", r" \1 ", items)
+        return ":\n" + items.strip() + ".\n"
+    return _CAPTION_EMOJI_LIST.sub(repl, text)
+
+
+def _caption_readable(text):
+    """Repair grammar and split run-ons while keeping emoji-led list items readable."""
+    text = _caption_format_emoji_lists(_caption_fix_grammar(text))
+    lines = []
+    for raw in text.splitlines():
+        raw = re.sub(r"\s+", " ", raw).strip()
+        if not raw:
+            if lines and lines[-1] != "":
+                lines.append("")
+            continue
+        if re.match(_CAPTION_ONE_EMOJI, raw):
+            lines.append(raw)
+            continue
+        parts = re.split(r"(?<=[.!?…])\s+|(?<=" + _CAPTION_EMOJI + r")(?!"+_CAPTION_EMOJI+r")\s*(?=\S)", raw)
+        for part in parts:
+            part = part.strip()
+            if part and any(ch.isalnum() for ch in part):
+                lines.append(part)
+    return "\n".join(lines).strip()
+
+
+def _caption_clean(s):
+    return re.sub(r"\s+", " ", _caption_readable(s).replace("\n", " ")).strip()
 
 def _caption_sentences(text):
     return [s for s in re.split(r"(?<=[.!?])\s+", _caption_clean(text)) if s]
