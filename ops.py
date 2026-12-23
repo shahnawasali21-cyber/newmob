@@ -640,21 +640,33 @@ def _caption_variations(description, limit=None):
     return candidates if limit is None else candidates[:limit]
 
 def _caption_cta_styles(sentence, url):
+    """Produce distinct readable CTA+link styles; deduplication is checked on the full post."""
+    sentence = _caption_complete_cta(sentence, url)
     if not CAPTION_LINK_MARKER.search(sentence):
-        sentence = sentence if sentence.endswith(":") else f"{sentence} [link]"
+        sentence = sentence.rstrip("!.?") + ": [link]"
+    head = CAPTION_LINK_MARKER.sub("", sentence).strip(" :.!—–-→")
     filled = CAPTION_LINK_MARKER.sub(lambda _: url, sentence)
     styles = [filled]
-    end = re.search(CAPTION_LINK_MARKER.pattern + r"[.!]?$", sentence, re.I)
-    head = (sentence[:end.start()] if end else sentence).rstrip(" :.!—–-→")
-    if head and (end or sentence.endswith(":")):
-        heads = [head]
+    if head:
+        variants = [
+            head, head.rstrip("!.?") + "!", head.rstrip("!.?") + ".",
+            " " .join(head.split()), "Please " + head[0].lower() + head[1:] if head else head,
+            "If you're curious, " + head[0].lower() + head[1:] if head else head,
+            "When you're ready, " + head[0].lower() + head[1:] if head else head,
+        ]
+        for h in variants:
+            h = h.strip()
+            if not h:
+                continue
+            styles.extend([
+                f"{h}: {url}", f"{h} → {url}", f"{h} —\n{url}",
+                f"{url} ← {h}", f"{h} 💌 {url}", f"{h} ✨ {url}",
+            ])
         clauses = head.split(", ")
         if len(clauses) > 1:
-            heads.append(", ".join(clauses[::-1]))
-        for h in heads:
-            styles.extend([f"{h}: {url}", f"{h} → {url}", f"{h} —\n{url}", f"{url} ← {h}"])
+            reverse = ", ".join(clauses[::-1])
+            styles.extend([f"{reverse}: {url}", f"{reverse} → {url}"])
     return list(dict.fromkeys(styles))
-
 
 def _caption_complete_cta(text, url=""):
     """Turn common CTA fragments into a grammatical, actionable line without adding personal claims."""
