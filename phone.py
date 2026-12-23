@@ -701,96 +701,76 @@ def trim_words(s, max_count):
 
 
 def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
-    """Keep whole words and a complete link; hashtags are optional per-post by percentage."""
+    """Build the entire caption offline, in the requested exact layout, before UI/media work.
+
+    Layout: description + one newline + CTA and link on the SAME line +
+    one newline + hashtags (one per line). Never add blank spacer lines.
+    Enforce Bluesky's 300 grapheme limit; keep the link/CTA intact and trim
+    description by whole words first, then drop whole hashtags only as needed.
+    """
     body, call = ascii_clean(text), ascii_clean(cta)
     full_link = (link_url or "").strip()
     display_link = re.sub(r"^https?://", "", full_link, flags=re.I)
-    fixed_tags = ["#amateur", "#finnish", "#redhead", "#smalltits"]
-    all_tags = list(dict((t.lower(), t) for t in fixed_tags + norm_tags(tags_raw)).values())
-    use_tags = bool(all_tags) and random.random() < max(0, min(100, int(hashtag_percent))) / 100.0
-    if not use_tags:
-        all_tags = []
 
-    marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
+    marker = r"(?i)\\[(?:your\\s+)?link\\]|\\{(?:your\\s+)?link\\}"
     body = re.sub(marker, lambda _: display_link, body) if display_link else re.sub(marker, "", body)
     call = re.sub(marker, lambda _: display_link, call) if display_link else re.sub(marker, "", call)
     if display_link:
         body = body.replace(full_link, "").replace(display_link, "").strip()
         call = call.replace(full_link, "").replace(display_link, "").strip()
 
-    log(f"caption input sizes: description={len(body)} chars/{graphemes(body)} graphemes, CTA={len(call)} chars, tags={len(norm_tags(tags_raw))}, link={bool(display_link)}")
-    style_index = random.randrange(5)
+    tags = norm_tags(tags_raw)
+    pct = max(0, min(100, int(hashtag_percent)))
+    include_tags = bool(tags) and random.random() < pct / 100.0
+    if not include_tags:
+        tags = []
 
-    def render(desc, cta_text, tags):
-        # Match the five requested preview layouts exactly; the final string is
-        # pasted into Bluesky as-is (no later reformatting).
-        tags_inline, tags_vertical = " ".join(tags), "\n".join(tags)
-        cta_link = (cta_text + (" " if cta_text and display_link else "") + display_link).strip()
-        parts = []
-        if style_index == 0:       # Style 1: separated CTA and link, paragraph spacing
-            parts = [desc, cta_text, display_link, tags_inline]
-            sep = "\n\n"
-        elif style_index == 1:     # Style 2: CTA + link on same line
-            parts = [desc, cta_link, tags_inline]
-            sep = "\n\n"
-        elif style_index == 2:     # Style 3: compact lines, CTA then link
-            parts = [desc, cta_text, display_link, tags_inline]
-            sep = "\n"
-            if tags_inline: parts[-1] = tags_inline
-            return "\n".join(x for x in parts if x).replace("\n" + tags_inline, "\n\n" + tags_inline).strip()
-        elif style_index == 3:     # Style 4: compact description, CTA + link together
-            parts = [desc, cta_link, tags_inline]
-            sep = "\n"
-        else:                      # Style 5: link separate, hashtags one per line
-            parts = [desc, cta_text, display_link, tags_vertical]
-            sep = "\n\n"
-        return sep.join(x for x in parts if x).strip()
+    # CTA and URL must never be separated by a newline or paragraph break.
+    cta_link = " ".join(x for x in (call, display_link) if x).strip()
+    def render(desc, selected_tags):
+        parts = [desc.strip()]
+        if cta_link:
+            parts.append(cta_link)
+        if selected_tags:
+            parts.append("\\n".join(selected_tags))
+        return "\\n".join(x for x in parts if x).strip()
 
     def fits(value):
         return graphemes(value) <= LIMIT and len(value.encode("utf-8")) <= 3000
 
-    log(f"caption style selected: {style_index + 1}/5; starting length check")
-    caption = render(body, call, all_tags)
-    log(f"caption initial size: {graphemes(caption)} graphemes/{len(caption.encode('utf-8'))} bytes; within limit={fits(caption)}")
-    while all_tags and not fits(caption):
-        all_tags.pop()
-        caption = render(body, call, all_tags)
-    if not fits(caption) and call:
-        call = trim_words(call, 45)
-        caption = render(body, call, all_tags)
-    if not fits(caption) and call:
-        call = ""
-        caption = render(body, call, all_tags)
+    log(f"caption build offline: desc={graphemes(body)} graphemes, CTA={len(call)} chars, link={len(display_link)} chars, tags={len(tags)}, hashtag_percent={pct}")
+    caption = render(body, tags)
+    log(f"caption assembled (description / CTA+link same-line / hashtags): {graphemes(caption)} of {LIMIT} graphemes; fits={fits(caption)}")
+
+    # Keep the CTA and full link intact. Remove complete hashtag tokens from the
+    # end only if their combined size makes the caption exceed 300.
+    removed_tags = 0
+    while tags and not fits(caption):
+        tags.pop()
+        removed_tags += 1
+        caption = render(body, tags)
+    if removed_tags:
+        log(f"caption limit: dropped {removed_tags} whole hashtag(s); retained {len(tags)}")
+
+    # Shorten description at word boundaries; never mutate CTA/link/hashtags.
+    trims = 0
+    while body and not fits(caption):
+        shortened = re.sub(r"\\s+\\S+$", "", body).rstrip()
+        if shortened == body:
+            shortened = trim_words(body, max(0, graphemes(body) - 20))
+        body = shortened
+        trims += 1
+        caption = render(body, tags)
+        if trims % 20 == 0:
+            log(f"caption limit recovery: {trims} whole-word trims, description now {graphemes(body)} graphemes")
     if not fits(caption):
-        # Remove trailing complete words until both grapheme and UTF-8 byte limits fit.
-        # NOTE: use real regex whitespace tokens (\\s), not literal backslash-s.
-        # The previous double-escaped pattern could leave body unchanged and loop forever.
-        trim_steps = 0
-        previous_body = body
-        while body and not fits(caption):
-            trim_steps += 1
-            body = re.sub(r"\s+\S+$", "", body).rstrip()
-            if body == previous_body:
-                # Defensive progress guarantee: trim a bounded chunk if regex unexpectedly
-                # cannot shorten the source, and report the input dimensions in the logs.
-                body = trim_words(body, max(0, graphemes(body) - 25))
-            previous_body = body
-            if trim_steps % 25 == 0:
-                log(f"caption length recovery: removed {trim_steps} words; body={graphemes(body)} graphemes")
-            if not body and not fits(caption):
-                caption = render("", "", all_tags)
-                break
-            caption = render(body, "", all_tags)
-        log(f"caption limit recovery finished after {trim_steps} trims; fits={fits(caption)}")
-    if not fits(caption):
-        while all_tags and not fits(caption):
-            all_tags.pop()
-            caption = render(body, "", all_tags)
-    if not fits(caption):
-        raise ValueError("Complete link and whole-word caption cannot fit Bluesky limit; refusing to cut text mid-word.")
-    log(f"caption layout style: {style_index + 1}/5")
-    log(f"hashtags included: {bool(all_tags)} | retained: {len(all_tags)} | setting: {hashtag_percent}%")
-    log("caption preview:", repr(caption[:250]))
+        raise ValueError(f"CTA+full link exceed Bluesky 300-character limit even without description/hashtags ({graphemes(caption)} graphemes)")
+
+    log(f"caption final: {graphemes(caption)}/{LIMIT} graphemes, {len(caption.encode('utf-8'))} bytes, style=description then CTA+link same line then hashtags")
+    log("caption preview:", repr(caption))
+    os.makedirs("screenshots", exist_ok=True)
+    with open("screenshots/caption_preview.txt", "w", encoding="utf-8") as f:
+        f.write(caption)
     return caption
 
 def ffmpeg(args, timeout):
