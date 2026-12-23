@@ -275,7 +275,7 @@ def mega_find(path, root="", remote_name=None):
     d, base = posixpath.split(path)
 
     # Fast path: expected folder exists and contains the exact filename.
-    r = rclone("lsf", rp(d, remote_name), "--files-only", timeout=120)
+    r = rclone("lsf", rp(d, remote_name), "--files-only", timeout=90, attempts=2)
     if r.returncode == 0 and base in r.stdout.splitlines():
         return path
 
@@ -285,7 +285,7 @@ def mega_find(path, root="", remote_name=None):
     # Search the configured media folder first. Some Mega accounts may not have
     # POST_DIR at all, so a failed folder listing should not stop drive-wide search.
     if where:
-        r = rclone("lsf", rp(where, remote_name), "-R", "--files-only", "--max-depth", "8", timeout=300)
+        r = rclone("lsf", rp(where, remote_name), "-R", "--files-only", "--max-depth", "8", timeout=180, attempts=2)
         if r.returncode == 0:
             hits = sorted((p for p in r.stdout.splitlines() if posixpath.basename(p).lower() == base.lower()),
                           key=lambda p: (p.count("/"), p))
@@ -297,7 +297,7 @@ def mega_find(path, root="", remote_name=None):
             log(f"expected folder '{where}' missing/unlistable on '{remote(remote_name)}'; will search whole drive")
 
     # Last resort: the file may be stored in a different folder on this same Mega.
-    r = rclone("lsf", rp("", remote_name), "-R", "--files-only", "--max-depth", "8", timeout=300)
+    r = rclone("lsf", rp("", remote_name), "-R", "--files-only", "--max-depth", "8", timeout=180, attempts=2)
     if r.returncode == 0:
         hits = sorted((p for p in r.stdout.splitlines() if posixpath.basename(p).lower() == base.lower()),
                       key=lambda p: (p.count("/"), p))
@@ -306,7 +306,7 @@ def mega_find(path, root="", remote_name=None):
                 (f" ({len(hits)} matches, using the shallowest)" if len(hits) > 1 else ""))
             return hits[0]
 
-    top = rclone("lsf", rp("", remote_name), "--max-depth", "1", timeout=300)
+    top = rclone("lsf", rp("", remote_name), "--max-depth", "1", timeout=90, attempts=2)
     names = re.findall(r"^\\[(.+?)\\]", read_text(RCLONE_CONF), re.M)
     raise RuntimeError(f"'{base}' is not on rclone remote '{remote(remote_name)}'. "
                        f"Top level of that remote has: {', '.join(top.stdout.split()[:25]) or '(nothing)'}. "
