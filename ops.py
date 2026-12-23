@@ -590,7 +590,7 @@ def _caption_short_sentence(description, max_chars=170):
     sentence = random.choice(good or sentences or [clean])
     sentence = sentence.strip(" \t\r\n")
     if len(sentence) > max_chars:
-        sentence = trim_words(sentence, max_chars) or sentence[:max_chars].rsplit(" ", 1)[0]
+        sentence = sentence[:max_chars].rsplit(" ", 1)[0]
     sentence = sentence.strip(" ,;:-")
     if sentence and sentence[-1] not in ".!?…":
         sentence += "."
