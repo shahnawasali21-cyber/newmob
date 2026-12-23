@@ -554,7 +554,9 @@ def _caption_format_emoji_lists(text):
 
 def _caption_readable(text):
     """Repair grammar and split run-ons while keeping emoji-led list items readable."""
-    text = _caption_format_emoji_lists(_caption_fix_grammar(text))\n    # Normalize literal escaped line breaks pasted into sheets or AI descriptions.\n    text = text.replace(r"\\r", " ").replace(r"\\n", " ").replace(r"\\N", " ")
+    text = _caption_format_emoji_lists(_caption_fix_grammar(text))
+    # Normalize literal escaped line breaks pasted into sheets or AI descriptions.
+    text = text.replace(r"\r", " ").replace(r"\n", " ").replace(r"\N", " ")
     lines = []
     for raw in text.splitlines():
         raw = re.sub(r"\s+", " ", raw).strip()
