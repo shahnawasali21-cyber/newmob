@@ -823,8 +823,15 @@ def description_caption(account, url_override=""):
     except Exception as e:
         log(f"CaptionHistory read failed; duplicate check limited to this run: {e}")
         history, used = None, []
-    # Randomize source order and CTA selection, then exhaust extractive permutations before repeating.
-    random.shuffle(entries)
+    # Prefer substantial, meaningful source descriptions over tiny generic
+    # fragments (e.g. "explicit content 😈"). Randomize among good-length rows
+    # first, using short rows only when the sheet has no fuller description.
+    substantial = [e for e in entries if len(_caption_clean(e.get("caption", ""))) >= 55]
+    preferred = substantial or entries
+    random.shuffle(preferred)
+    entries = preferred + [e for e in entries if e not in preferred]
+
+    # Randomize CTA choice and exhaust full-description variants before repeating.
     for entry in entries:
         desc, ctas = entry["caption"], entry["ctas"]
         if not desc:
