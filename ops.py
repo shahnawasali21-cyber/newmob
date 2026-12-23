@@ -426,11 +426,6 @@ DEFAULT_SETTINGS = [
     ["AUTO_CAPTIONS_ENABLED", "TRUE", "Generate a caption from the Description tab for each image/video post (TRUE/FALSE)"],
     ["hashtags_source", "credentials", "Hashtags to append: credentials (each account's Credentials.hashtags), postplan (PostPlan.hashtags), both, or none"],
     ["HASHTAG_POST_PERCENTAGE", "100", "Percentage of posts that include hashtags (0 = no hashtags, 100 = every post)"],
-    ["CAPTION_MAX_CHARS", "180", "Maximum description/caption text characters before CTA, link and hashtags (0-300)"],
-    ["CTA_MAX_CHARS", "65", "Maximum CTA characters; CTA is shortened at word boundaries if needed (0-300)"],
-    ["HASHTAG_MAX_CHARS", "80", "Maximum total hashtag block characters; hashtags are kept whole (0-300)"],
-    ["LINK_MAX_CHARS", "80", "Expected link budget. Full link is never cut; set this high enough for your complete link"],
-    ["CAPTION_TOTAL_LIMIT", "300", "Maximum complete Bluesky post caption graphemes; platform maximum is 300"],
 ]
 
 
@@ -469,12 +464,7 @@ def load_settings():
             "LINK_PERCENTAGE": min(100, _int(raw.get("link_percentage"), 0)),
             "AUTO_CAPTIONS_ENABLED": str(raw.get("auto_captions_enabled", "true")).strip().lower() in ("1", "true", "yes", "on"),
             "hashtags_source": str(raw.get("hashtags_source", "credentials")).strip().lower() or "credentials",
-            "HASHTAG_POST_PERCENTAGE": min(100, _int(raw.get("hashtag_post_percentage"), 100)),
-            "CAPTION_MAX_CHARS": min(300, _int(raw.get("caption_max_chars"), 180)),
-            "CTA_MAX_CHARS": min(300, _int(raw.get("cta_max_chars"), 65)),
-            "HASHTAG_MAX_CHARS": min(300, _int(raw.get("hashtag_max_chars"), 80)),
-            "LINK_MAX_CHARS": min(300, _int(raw.get("link_max_chars"), 80)),
-            "CAPTION_TOTAL_LIMIT": min(300, max(1, _int(raw.get("caption_total_limit"), 300)))}
+            "HASHTAG_POST_PERCENTAGE": min(100, _int(raw.get("hashtag_post_percentage"), 100))}
 
 
 def plan_types(n, img_pct, vid_pct):
