@@ -1026,9 +1026,9 @@ def post_all():
         except Exception as e:
             log("FAILED:", f"{type(e).__name__}: {e}")
             try:
-                ops.set_status(item["row"], "failed")
+                ops.set_status(item["row"], "not posted - retry")
             except Exception as e2:
-                log("could not write failed status:", e2)
+                log("could not release claim / write retry status:", e2)
             summary["failed"] += 1
             fails += 1
         finally:
