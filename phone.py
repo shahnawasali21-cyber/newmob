@@ -712,7 +712,7 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
     full_link = (link_url or "").strip()
     display_link = re.sub(r"^https?://", "", full_link, flags=re.I)
 
-    marker = r"(?i)\\[(?:your\\s+)?link\\]|\\{(?:your\\s+)?link\\}"
+    marker = r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}"
     body = re.sub(marker, lambda _: display_link, body) if display_link else re.sub(marker, "", body)
     call = re.sub(marker, lambda _: display_link, call) if display_link else re.sub(marker, "", call)
     if display_link:
@@ -732,8 +732,8 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
         if cta_link:
             parts.append(cta_link)
         if selected_tags:
-            parts.append("\\n".join(selected_tags))
-        return "\\n".join(x for x in parts if x).strip()
+            parts.append("\n".join(selected_tags))
+        return "\n".join(x for x in parts if x).strip()
 
     def fits(value):
         return graphemes(value) <= LIMIT and len(value.encode("utf-8")) <= 3000
@@ -755,7 +755,7 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100):
     # Shorten description at word boundaries; never mutate CTA/link/hashtags.
     trims = 0
     while body and not fits(caption):
-        shortened = re.sub(r"\\s+\\S+$", "", body).rstrip()
+        shortened = re.sub(r"\s+\S+$", "", body).rstrip()
         if shortened == body:
             shortened = trim_words(body, max(0, graphemes(body) - 20))
         body = shortened
