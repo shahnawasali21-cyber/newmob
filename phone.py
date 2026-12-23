@@ -743,9 +743,9 @@ def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100,
             pieces.append(call.strip())
         if display_link:
             pieces.append(display_link)
-        main = "\\n\\n".join(pieces)
+        main = " ".join(pieces)
         tag_block = " ".join(selected_tags)
-        return main + ("\\n\\n" + tag_block if tag_block else "")
+        return main + (" " + tag_block if tag_block else "")
 
     def fits(value):
         return graphemes(value) <= total_limit and len(value.encode("utf-8")) <= 3000
