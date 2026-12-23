@@ -57,7 +57,7 @@ jobs:
     if: needs.prepare.outputs.rows != '[]'
     name: Restore + post sheet row ${{ matrix.row }}
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -142,6 +142,7 @@ jobs:
           key: android-sdk-emulator-${{ runner.os }}-${{ inputs.api_level }}-google-apis-x86_64-v1
 
       - name: Emulator - install, spoof, restore session, post, save session back
+        timeout-minutes: 25
         id: emu
         if: steps.fetch.outputs.exists == 'true'
         continue-on-error: true
