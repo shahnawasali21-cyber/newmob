@@ -28,9 +28,11 @@ def log(*a):
 
 # ============================================================ adb basics
 def adb_rc(*args, timeout=60, binary=False):
-    """(returncode, stdout, stderr). Timeouts return rc 124 without a traceback (it would print the command)."""
+    """Run adb against the row-owned emulator serial when configured."""
+    serial = os.environ.get("ADB_SERIAL", "").strip()
+    cmd = ["adb"] + (["-s", serial] if serial else []) + list(args)
     try:
-        r = subprocess.run(["adb", *args], capture_output=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 124, b"" if binary else "", ""
     if binary:
