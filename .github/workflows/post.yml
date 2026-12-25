@@ -1,12 +1,8 @@
-name: Bluesky - Restore sessions and post from Mega
+name: Bluesky - Restore sessions and post from Mega (3 accounts per job)
 
 on:
   workflow_dispatch:
     inputs:
-      accounts_per_job:
-        description: "Accounts (sheet rows) restored+posted sequentially per GitHub job / runner / IP"
-        default: "3"
-        type: string
       limit:
         description: "Max accounts to restore this run (0 = all rows marked logged in)"
         default: "0"
@@ -16,7 +12,7 @@ on:
         default: "33"
         options: ["32", "33", "34", "35"]
       post_videos:
-        description: "Post from the PostPlan tab (images + videos from Mega) after restoring"
+        description: "Post from the PostPlan tab (images + videos from Mega) after restoring each account"
         type: boolean
         default: true
       max_videos:
@@ -26,6 +22,9 @@ on:
         description: "Also retry PostPlan rows whose status is failed"
         type: boolean
         default: false
+      accounts_per_job:
+        description: "Accounts per runner job (same GitHub IP, clean emulator each)"
+        default: "3"
 
 permissions:
   contents: read
@@ -45,50 +44,38 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
-      rows: ${{ steps.p.outputs.rows }}
       groups: ${{ steps.p.outputs.groups }}
     steps:
       - uses: actions/checkout@v4
-      - name: List sheet rows marked logged in and split them into jobs
+      - name: Group sheet rows marked logged in
         id: p
         env:
           LIMIT: ${{ inputs.limit }}
           GROUP_SIZE: ${{ inputs.accounts_per_job }}
         run: |
           pip install -q gspread google-auth
-          python3 ops.py pending --mode loggedin --limit "${LIMIT:-0}" --group-size "${GROUP_SIZE:-1}"
+          python3 ops.py groups --mode loggedin --limit "${LIMIT:-0}" --group-size "${GROUP_SIZE:-3}"
 
-  # One job = one GitHub runner = one IP = one emulator. Inside that job the accounts run one after
-  # another: wipe -> install -> apply that row's device profile -> restore -> post -> save session.
   restore:
     needs: prepare
-    if: needs.prepare.outputs.rows != '[]'
-    name: Restore + post rows ${{ matrix.group }}
+    if: needs.prepare.outputs.groups != '[]'
+    name: Restore + post group ${{ matrix.group }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
       max-parallel: 2
-      matrix: ${{ fromJSON(needs.prepare.outputs.groups) }}
+      matrix:
+        group: ${{ fromJSON(needs.prepare.outputs.groups) }}
     env:
-      ROWS: ${{ matrix.group }}
       RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
-      RUN_TOKEN: ${{ github.run_id }}-${{ matrix.slug }}
+      RUN_TOKEN: ${{ github.run_id }}-${{ join(matrix.group, '-') }}
       POST_VIDEOS: ${{ inputs.post_videos }}
       MAX_VIDEOS: ${{ inputs.max_videos }}
       RETRY_FAILED: ${{ inputs.retry_failed }}
-      BATCH_TIME_BUDGET: "3300"
+      API_LEVEL: ${{ inputs.api_level }}
     steps:
       - uses: actions/checkout@v4
-
-      # Loads the first row of the batch so the AVD is created with that account's screen profile and
-      # its password is masked. The emulator script loads each row again as it reaches it.
-      - name: Load the first account row of this batch
-        id: row
-        continue-on-error: true
-        run: |
-          pip install -q gspread google-auth
-          python3 ops.py row "${ROWS%%,*}" --restore
 
       - name: Download Unicode-safe Android input keyboard
         run: |
@@ -96,22 +83,19 @@ jobs:
           test -s ADBKeyboard.apk
           echo "ADBKeyboard APK downloaded ($(stat -c%s ADBKeyboard.apk) bytes)"
 
+      - name: Install rclone + gspread
+        run: |
+          curl -fsSL https://rclone.org/install.sh | sudo bash > /dev/null
+          pip install -q gspread google-auth
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      # Downloads every account's session archive up front, each into its own file keyed by sheet row,
-      # plus the shared Bluesky APK. Rows without a backup are recorded as failed right here.
-      - name: Install rclone + download this job's sessions and the Bluesky APK
-        id: fetch
-        run: |
-          curl -fsSL https://rclone.org/install.sh | sudo bash > /dev/null
-          python3 ops.py fetch --session --rows "$ROWS"
-
       - name: Install ffmpeg (fast path; no full apt mirror update)
-        if: steps.fetch.outputs.exists == 'true' && inputs.post_videos
+        if: inputs.post_videos
         timeout-minutes: 6
         run: |
           # Hosted Ubuntu images often already include ffmpeg; avoid apt-get update (it can
@@ -137,13 +121,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/ffmpeg" -version | head -1
 
-      - name: Check PostPlan + Settings
-        if: steps.fetch.outputs.exists == 'true' && inputs.post_videos
-        continue-on-error: true
-        run: python3 ops.py plan
-
       # Cache Android SDK binaries and system image only. AVD userdata, app data, and sessions are outside this cache.
-      # actions/cache saves these paths at job end, after the emulator action has installed any missing SDK pieces.
       - name: Cache Android SDK + emulator image (API-specific)
         uses: actions/cache@v4
         with:
@@ -152,39 +130,74 @@ jobs:
             ${{ env.ANDROID_HOME }}/platform-tools
             ${{ env.ANDROID_HOME }}/platforms/android-${{ inputs.api_level }}
             ${{ env.ANDROID_HOME }}/system-images/android-${{ inputs.api_level }}/google_apis/x86_64
-          key: android-sdk-emulator-${{ runner.os }}-${{ inputs.api_level }}-google_apis-x86_64-v1
+          key: android-sdk-emulator-${{ runner.os }}-${{ inputs.api_level }}-google-apis-x86_64-v1
 
-      - name: "Emulator - for each row: install, restore session, post, wipe"
-        timeout-minutes: 78
-        id: emu
-        if: steps.fetch.outputs.exists == 'true'
+      - name: Ensure emulator + system image are installed
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" "emulator" \
+            "platforms;android-$API_LEVEL" \
+            "system-images;android-$API_LEVEL;google_apis;x86_64" >/dev/null
+
+      - name: Restore + post each account in this group on a clean emulator
+        timeout-minutes: 80
         continue-on-error: true
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: ${{ inputs.api_level }}
-          target: google_apis
-          arch: x86_64
-          profile: pixel_6
-          cores: 2
-          ram-size: 2048M
-          disk-size: 8G
-          emulator-boot-timeout: 600
-          pre-emulator-launch-script: python3 ops.py patch-avd
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot-save -wipe-data -writable-system
-          disable-animations: true
-          script: python3 phone.py restore
-        env:
-          BATCH_ROWS: ${{ steps.fetch.outputs.ready }}
+        run: |
+          set -u
+          GROUP='${{ join(matrix.group, ' ') }}'
+          SLOT=0
+          for ROW in $GROUP; do
+            SLOT=$((SLOT+1))
+            echo "================ SLOT $SLOT: row $ROW ================"
+            ENVFILE="/tmp/env-$ROW.sh"
+            python3 ops.py row-env "$ROW" --restore --out "$ENVFILE"
+            # shellcheck disable=SC1090
+            source "$ENVFILE"
+            export RUN_TOKEN="${RUN_TOKEN}-${ROW}"
 
-      - name: Record rows the emulator never reached
-        if: always() && steps.fetch.outputs.exists == 'true'
-        run: python3 ops.py finish restore --rows "$ROWS"
+            echo "--- fetch session + APK for row $ROW (device $CHOICE) ---"
+            rm -f session/bluesky-session.tar.zst
+            python3 ops.py fetch --session
 
-      - name: Upload screenshots
+            echo "--- boot clean emulator for row $ROW ---"
+            export ANDROID_AVD_HOME="$HOME/.android/avd"
+            mkdir -p "$ANDROID_AVD_HOME"
+            echo "no" | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+              -n test -k "system-images;android-$API_LEVEL;google_apis;x86_64" -d pixel_6 --force >/dev/null
+            python3 ops.py patch-avd
+
+            "$ANDROID_HOME/emulator/emulator" -avd test \
+              -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim \
+              -camera-back none -no-metrics -no-snapshot -wipe-data -writable-system \
+              >"/tmp/emulator-$ROW.log" 2>&1 &
+            EMU_PID=$!
+            adb wait-for-device
+            for i in $(seq 1 180); do
+              [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break
+              sleep 2
+            done
+
+            echo "--- run phone.py restore for row $ROW ---"
+            python3 phone.py restore || true
+
+            echo "--- finish row $ROW ---"
+            BACKUP_EXISTS="$( [ -s session/bluesky-session.tar.zst ] && echo true || echo false )" \
+              python3 ops.py finish restore || true
+
+            echo "--- kill + wipe emulator for row $ROW ---"
+            adb emu kill || true
+            kill "$EMU_PID" 2>/dev/null || true
+            sleep 5
+            rm -rf "$ANDROID_AVD_HOME/test.avd" "$ANDROID_AVD_HOME/test.ini"
+            rm -f session/bluesky-session.tar.zst
+          done
+
+      - name: Upload screenshots (per-slot captured by artifacts below)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: restore-shots-${{ matrix.slug }}
+          name: group-shots-${{ join(matrix.group, '-') }}
           path: screenshots/
           if-no-files-found: warn
           retention-days: 7
@@ -193,14 +206,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: result-restore-${{ matrix.slug }}
+          name: result-group-${{ join(matrix.group, '-') }}
           path: results/
           if-no-files-found: ignore
           retention-days: 1
 
   update-sheet:
     needs: [prepare, restore]
-    if: always() && needs.prepare.outputs.rows != '[]'
+    if: always() && needs.prepare.outputs.groups != '[]'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -210,7 +223,7 @@ jobs:
           pattern: result-*
           path: results
           merge-multiple: true
-      - name: Write results to the Credentials tab (status + device)
+      - name: Write results to the Credentials tab (status + device + profile_status)
         run: |
           pip install -q gspread google-auth
           python3 ops.py apply results
