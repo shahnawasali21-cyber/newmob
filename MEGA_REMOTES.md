@@ -35,12 +35,12 @@ pass = MEGA_MEDIA_PASSWORD_3
 - `MEGA_BACKUP_REMOTE`: backup/APK remote; defaults to `mega1`.
 - `MEGA_MEDIA_REMOTES`: comma-separated media remote allowlist, such as `mega2,mega3,mega4`. If omitted, all configured `megaN` remotes where N >= 2 are included.
 - `MEGA_AVATAR_REMOTE`: remote for profile avatar files; defaults to the first media remote.
-- `MEGA_POST_DIR`: media source folder; defaults to `postmedia`.
-- `MEGA_DONE_DIR`: folder for posted media; defaults to `postmedia_posted`.
+- In the Google Sheet `Settings` tab, set `upload_folder` to the exact folder the workflow should list and download media from (default `postmedia`). It does not recursively search that folder or search the rest of Mega.
+- In `Settings`, set `move_folder` to the folder where successfully posted media should be moved (default `postmedia_posted`).
 
 ## PostPlan
 
-Existing columns remain supported. Optionally add a `mega_account` column and enter a media remote name (such as `mega3`) per row to pin that file to a specific media account. Leave it blank to distribute by filename across the configured media pool. Values `mega1` or any remote outside the media pool are rejected to protect backups.
+Existing columns remain supported. Optionally add a `mega_account` column and enter a media remote name (such as `mega3`) per row to pin that file to a specific media account. Leave it blank to check the exact filename directly inside the configured `Settings.upload_folder` across the configured media pool. Already-`POSTED` filenames are excluded from future selection. Values `mega1` or any remote outside the media pool are rejected to protect backups.
 
 ## Safety note
 
