@@ -1,1190 +1,1288 @@
 #!/usr/bin/env python3
-"""Emulator-side (adb) part of the Bluesky workflows. Replaces all the old .sh files.
+"""Runner-side helper for the Bluesky workflows (Google Sheet, Mega/rclone, device profiles, profile setup).
+phone.py (emulator side, adb) imports this file. Nothing here needs adb.
 
-  phone.py login     fresh emulator: install Bluesky -> spoof device -> log in -> save session to session/
-  phone.py restore   fresh emulator: install -> spoof -> restore saved session -> check login (password
-                     re-login if it was signed out) -> post from PostPlan -> save the refreshed session to Mega
+Commands (all run from the repo root):
+  pending --mode pending|loggedin [--limit N] [--include-blocked]   -> JSON list of sheet row numbers
+  groups  --mode pending|loggedin [--limit N] [--group-size N] [--include-blocked] -> JSON list of groups
+  row ROW [--device NAME] [--restore]    load one account row + pick device, exports env for later steps
+  row-env ROW --out FILE [--device NAME] [--restore]  same as row, writes a bash-sourceable env file
+  fetch [--session]                      download the Bluesky APK zip (and this account's session) from Mega
+  plan                                   print Settings + open image/video counts of the PostPlan tab
+  patch-avd                              apply the chosen device name/screen to the AVD config
+  finish login|restore                   profile + session upload (login) and write results/result-<row>.json
+  apply [DIR]                            write the results/*.json files back to the Credentials tab
 
-Env (set by `ops.py row`): BSKY_USER, BSKY_PASS, DEVICE_*, SCREEN_*.  Also: POST_VIDEOS, MAX_VIDEOS, SAVE_SESSION.
-Never prints the password.
+Env: GSHEET_SA_JSON, SHEET_ID (optional), RCLONE_CONF, MEGA_APK_ZIP, MEGA_BACKUP_DIR, MEGA_POST_DIR, MEGA_DONE_DIR
 """
-import base64, glob, hashlib, html, json, os, posixpath, random, re, shutil, subprocess, sys, time
-import xml.etree.ElementTree as ET
+import argparse, difflib, glob, html, io, itertools, json, os, posixpath, random, re, subprocess, sys, tempfile, time, textwrap, unicodedata
+import urllib.error, urllib.parse, urllib.request, zipfile
 
-import ops
+DEFAULT_SHEET_ID = "1x1NvDQnNeEnbG-UIuMoPJg0wV4eeZgV1OqhZyWSs9mM"
+COLS = ["password", "username", "status", "device"]
+APK_ZIP = os.environ.get("MEGA_APK_ZIP", "blueskyapk/bluesky-backup.zip")
+BACKUP_DIR = os.environ.get("MEGA_BACKUP_DIR", "blueskybackup")
+POST_DIR = os.environ.get("MEGA_POST_DIR", "postmedia")
+DONE_DIR = os.environ.get("MEGA_DONE_DIR", "postmedia_posted")
+SESSION = "session/bluesky-session.tar.zst"
+SHOTS = "screenshots"
+RCLONE_CONF = os.path.expanduser("~/.config/rclone/rclone.conf")
 
-PKG = "xyz.blueskyweb.app"
-OUT = "screenshots"
-USER, PASS = os.environ.get("BSKY_USER", ""), os.environ.get("BSKY_PASS", "")
-os.makedirs(OUT, exist_ok=True)
-
-
-def refresh_account():
-    """Re-read the account for the current sheet row. The batch runner switches accounts inside one
-    emulator, so module globals cannot be fixed at import time."""
-    global USER, PASS
-    USER = os.environ.get("BSKY_USER", "")
-    PASS = os.environ.get("BSKY_PASS", "")
-    return USER
-
-
-def sess():
-    """This account's session archive: one file per sheet row in batch mode."""
-    return os.environ.get("SESSION_FILE") or ops.SESSION
+# market name, model, brand, manufacturer, build id, product name, device code, width, height, dpi
+DEVICES = {
+    "Infinix Smart 8 Plus":     ("Infinix Smart 8 Plus", "Infinix Smart 8 Plus", "Infinix", "INFINIX", "X6526-H894A-U-GL-240115V1", "X6526-GL", "Infinix-X6526", 720, 1612, 270),
+    "Infinix Hot 40 Pro":       ("Infinix Hot 40 Pro", "Infinix Hot 40 Pro", "Infinix", "INFINIX", "X6837-H8917ABCD-U-GL-240102V1", "X6837-GL", "Infinix-X6837", 1080, 2460, 400),
+    "Infinix Note 30":          ("Infinix Note 30", "Infinix Note 30", "Infinix", "INFINIX", "X6833B-H8915-U-GL-231010V1", "X6833B-GL", "Infinix-X6833B", 1080, 2460, 400),
+    "Samsung Galaxy S24 Ultra": ("Galaxy S24 Ultra", "SM-S928B", "samsung", "samsung", "UP1A.231005.007.S928BXXU1AXBA", "e3qxxx", "e3q", 1080, 2340, 420),
+    "Samsung Galaxy S23":       ("Galaxy S23", "SM-S911B", "samsung", "samsung", "TP1A.220624.014.S911BXXU2BWLA", "dm1qxxx", "dm1q", 1080, 2340, 420),
+    "Samsung Galaxy A54 5G":    ("Galaxy A54 5G", "SM-A546E", "samsung", "samsung", "TP1A.220624.014.A546EXXU5CXA1", "a54xnsxx", "a54x", 1080, 2340, 400),
+    "Samsung Galaxy A15":       ("Galaxy A15", "SM-A155F", "samsung", "samsung", "UP1A.231005.007.A155FXXU2AXB1", "a15xx", "a15", 1080, 2340, 400),
+    "Samsung Galaxy M34 5G":    ("Galaxy M34 5G", "SM-M346B", "samsung", "samsung", "TP1A.220624.014.M346BXXU3AWK1", "m34xnsxx", "m34x", 1080, 2340, 400),
+    "vivo V29":                 ("vivo V29", "V2250", "vivo", "vivo", "V2250_A_1.9.12.1", "V2250", "V2250", 1080, 2400, 400),
+    "vivo V27":                 ("vivo V27", "V2231", "vivo", "vivo", "V2231_A_1.8.6.3", "V2231", "V2231", 1080, 2400, 400),
+    "vivo Y36":                 ("vivo Y36", "V2247", "vivo", "vivo", "V2247_A_1.5.10.2", "V2247", "V2247", 1080, 2408, 400),
+    "vivo Y27":                 ("vivo Y27", "V2249", "vivo", "vivo", "V2249_A_1.4.8.1", "V2249", "V2249", 1080, 2388, 400),
+    "vivo X90 Pro":             ("vivo X90 Pro", "V2242", "vivo", "vivo", "V2242_A_1.9.7.4", "V2242", "V2242", 1080, 2400, 420),
+}
+DEVICE_VARS = ["DEVICE_MARKET", "DEVICE_MODEL", "DEVICE_BRAND", "DEVICE_MANUF", "DEVICE_BUILD",
+               "DEVICE_PNAME", "DEVICE_CODE", "SCREEN_W", "SCREEN_H", "SCREEN_DPI"]
 
 
 def log(*a):
-    line = f"[{time.strftime('%H:%M:%S')}] " + " ".join(str(x) for x in a)
-    print(line, flush=True)
-    with open(f"{OUT}/phone_log.txt", "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    print("[ops]", *a, flush=True)
 
 
-# ============================================================ adb basics
-def adb_rc(*args, timeout=60, binary=False):
-    """(returncode, stdout, stderr). Timeouts return rc 124 without a traceback (it would print the command)."""
+def die(msg):
+    sys.exit(f"ERROR: {msg}")
+
+
+def _append(env_name, text):
+    path = os.environ.get(env_name)
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(text)
+
+
+def env_set(name, value):
+    """Export to later workflow steps (multi-line safe)."""
+    value = str(value)
+    os.environ[name] = value
+    delim = "EOF_" + os.urandom(8).hex()
+    _append("GITHUB_ENV", f"{name}<<{delim}\n{value}\n{delim}\n")
+
+
+def gh_output(name, value):
+    _append("GITHUB_OUTPUT", f"{name}={value}\n")
+
+
+def read_text(path, default=""):
     try:
-        r = subprocess.run(["adb", *args], capture_output=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return 124, b"" if binary else "", ""
-    if binary:
-        return r.returncode, r.stdout, r.stderr
-    return r.returncode, r.stdout.decode("utf-8", "replace").replace("\r", ""), r.stderr.decode("utf-8", "replace").replace("\r", "")
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return default
 
 
-def adb(*args, timeout=60, binary=False):
-    return adb_rc(*args, timeout=timeout, binary=binary)[1]
+def write_text(path, text):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
 
 
-def wait_ready(boot_timeout=420):
-    n = 0
-    while adb("get-state").strip() != "device":
-        n += 1
-        if n > 150:
-            log("device never came back:", adb("devices"))
-            return False
-        if n % 30 == 0:
-            log(f"still not online after {n * 2}s, restarting adb server")
-            adb("kill-server"); adb("start-server")
-        time.sleep(2)
-    t0 = time.time()
-    while adb("shell", "getprop", "sys.boot_completed").strip() != "1":
-        if time.time() - t0 > boot_timeout:
-            log("boot_completed never reached 1")
-            return False
-        time.sleep(2)
-    for _ in range(90):
-        if any(l.startswith("package:") for l in adb("shell", "pm", "list", "packages").splitlines()):
+# ============================================================ Google Sheet
+def retry(fn, *a, tries=6, **kw):
+    import gspread
+    for i in range(tries):
+        try:
+            return fn(*a, **kw)
+        except gspread.exceptions.APIError:
+            if i == tries - 1:
+                raise
+            time.sleep(5 * (i + 1) + random.random() * 3)
+
+
+def book():
+    import gspread
+    gc = gspread.service_account_from_dict(json.loads(os.environ["GSHEET_SA_JSON"]))
+    return retry(gc.open_by_key, os.environ.get("SHEET_ID") or DEFAULT_SHEET_ID)
+
+
+def canon(h):
+    return re.sub(r"[^a-z0-9]+", "_", (h or "").strip().lower()).strip("_")
+
+
+def norm_user(u):
+    return (u or "").strip().lower().lstrip("@")
+
+
+def norm_status(s):
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def accounts():
+    """(worksheet, canonical header list, rows). Each row is a dict of canonical column -> value plus
+    '_row' = the real sheet row number. Rows without a username are skipped."""
+    ws = retry(book().worksheet, "Credentials")
+    vals = retry(ws.get_all_values)
+    hdr = [canon(h) for h in (vals[0] if vals else [])]
+    missing = [c for c in COLS if c not in hdr]
+    if missing:
+        die(f"Credentials tab is missing column(s) {missing} (found: {hdr})")
+    rows = []
+    for n, r in enumerate(vals[1:], 2):
+        d = {}
+        for h, v in zip(hdr, r):
+            if h and h not in d:
+                d[h] = v.strip()
+        for c in COLS:
+            d.setdefault(c, "")
+        d["_row"] = n
+        if d["username"]:
+            rows.append(d)
+    return ws, hdr, rows
+
+
+def pick(row, *names):
+    return next((row[n] for n in names if row.get(n)), "")
+
+
+def my_row(rows):
+    n = int(os.environ.get("BSKY_ROW") or 0)
+    user = norm_user(os.environ.get("BSKY_USER"))
+    return next((r for r in rows if r["_row"] == n), None) or next((r for r in rows if norm_user(r["username"]) == user), None)
+
+
+# ============================================================ Mega (rclone)
+def remote(preferred=None):
+    """Resolve a remote; APK and account backups use mega1 by default."""
+    names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
+    want = preferred or os.environ.get("RCLONE_REMOTE") or os.environ.get("MEGA_BACKUP_REMOTE", "mega1")
+    if want in names:
+        return want
+    if len(names) == 1:
+        return names[0]
+    die(f"rclone remote '{want}' is not configured (available: {names})")
+
+
+def media_remotes():
+    """Configured media remotes; mega1 is reserved for APK and account backups."""
+    names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
+    pool = [x.strip() for x in os.environ.get("MEGA_MEDIA_REMOTES", "").split(",") if x.strip()]
+    if not pool:
+        pool = [n for n in names if re.fullmatch(r"mega\d+", n, re.I) and int(n[4:]) >= 2]
+    bad = [n for n in pool if n not in names or n.lower() == "mega1"]
+    if bad:
+        die(f"MEGA_MEDIA_REMOTES contains unavailable/reserved remotes {bad}; config has {names}")
+    if not pool:
+        die("No media remotes found; add [mega2], [mega3], ... to RCLONE_CONF")
+    return pool
+
+
+def choose_media_remote(item):
+    explicit = (item.get("mega_account") or "").strip()
+    pool = media_remotes()
+    if explicit:
+        if explicit not in pool:
+            die(f"PostPlan mega_account '{explicit}' is not in media remotes {pool}")
+        candidates = [explicit]
+    else:
+        # Auto mode: search every configured media Mega, mega2 onward, until
+        # the file exists. This supports files distributed across mega2..megaN.
+        candidates = pool
+    name = (item.get("file_name") or "").strip()
+    for chosen in candidates:
+        try:
+            path = mega_find(f"{POST_DIR}/{name}", root=POST_DIR, remote_name=chosen)
+            item["mega_remote"] = chosen
+            item["mega_path"] = path
+            log(f"media file '{name}' found on '{chosen}' at '{path}'")
+            return chosen
+        except RuntimeError as e:
+            log(f"file not on '{chosen}': {str(e)[:220]}")
+    die(f"media '{name}' not found in configured remotes {candidates}. Add the remote's [megaN] config to RCLONE_CONF or specify mega_account in PostPlan.")
+
+
+TRANSIENT = re.compile(r"previous auth keys failed|unexpected end of JSON|too many requests|EAGAIN|temporarily|"
+                       r"connection reset|timeout awaiting|i/o timeout|try again", re.I)
+
+
+def _drop_cached_auth():
+    """rclone caches the Mega session (session_id / master_key) in the config; if Mega rejects it, remove it so
+    the next call logs in again with the user + password."""
+    conf = read_text(RCLONE_CONF)
+    keep = [l for l in conf.splitlines() if not re.match(r"\s*(session_id|master_key)\s*=", l)]
+    if len(keep) != len(conf.splitlines()):
+        write_text(RCLONE_CONF, "\n".join(keep) + "\n")
+        log("removed the cached Mega session keys from the rclone config")
+
+
+def rclone(*args, timeout=900, attempts=4):
+    """Runs rclone, streaming its log (-v) live; stdout is captured. Transient Mega errors (stale login keys,
+    rate limits, resets) are retried with a pause; 'not found' style errors are not."""
+    import threading
+    log("rclone", args[0], *[a for a in args[1:3] if not a.startswith("-")])
+    for attempt in range(1, attempts + 1):
+        p = subprocess.Popen(["rclone", *args, "-v", "--retries", "1", "--low-level-retries", "3"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, err = [], []
+
+        def pump(stream, sink, echo):
+            for line in stream:
+                sink.append(line)
+                if echo:
+                    sys.stderr.write(line); sys.stderr.flush()
+        ts = [threading.Thread(target=pump, args=(p.stdout, out, False), daemon=True),
+              threading.Thread(target=pump, args=(p.stderr, err, True), daemon=True)]
+        for t in ts:
+            t.start()
+        try:
+            p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            log(f"rclone {args[0]} timed out after {timeout}s")
+        for t in ts:
+            t.join(5)
+        rc, text = (p.returncode if p.returncode is not None else 124), "".join(err)
+        if rc == 0 or attempt == attempts or not TRANSIENT.search(text):
+            return subprocess.CompletedProcess(args, rc, "".join(out), text[-2000:])
+        log(f"transient Mega error (attempt {attempt}/{attempts}) - retrying")
+        if re.search(r"previous auth keys|unexpected end of JSON", text, re.I):
+            _drop_cached_auth()
+        time.sleep(8 * attempt + random.random() * 4)
+
+
+def rp(path="", remote_name=None):
+    return f"{remote(remote_name)}:{path.strip('/')}"
+
+
+def tail(r, n=300):
+    return ((r.stderr or "") + (r.stdout or "")).strip()[-n:] or "no output"
+
+
+def setup_rclone():
+    conf = os.environ.get("RCLONE_CONF", "")
+    if conf.strip():
+        write_text(RCLONE_CONF, conf.rstrip() + "\n")
+        os.chmod(RCLONE_CONF, 0o600)
+    names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
+    if not names:
+        die("RCLONE_CONF secret is empty or has no [remote] section")
+    media_pool = [n for n in names if re.fullmatch(r"mega\d+", n, re.I) and int(n[4:]) >= 2]
+    log(f"rclone remotes in config: {names}; backup/APK remote='{remote(os.environ.get('MEGA_BACKUP_REMOTE', 'mega1'))}'; media pool={media_pool}")
+
+
+def mega_find(path, root="", remote_name=None):
+    """Find a file by exact path, then search its expected folder, then the whole Mega drive."""
+    path = path.strip("/")
+    d, base = posixpath.split(path)
+
+    # Fast path: expected folder exists and contains the exact filename.
+    r = rclone("lsf", rp(d, remote_name), "--files-only", timeout=90, attempts=2)
+    if r.returncode == 0 and base in r.stdout.splitlines():
+        return path
+
+    where = root.strip("/")
+    log(f"'{path}' is not at that exact path - searching {where or 'the whole Mega drive'} for '{base}'")
+
+    # Search the configured media folder first. Some Mega accounts may not have
+    # POST_DIR at all, so a failed folder listing should not stop drive-wide search.
+    if where:
+        r = rclone("lsf", rp(where, remote_name), "-R", "--files-only", "--max-depth", "8", timeout=180, attempts=2)
+        if r.returncode == 0:
+            hits = sorted((p for p in r.stdout.splitlines() if posixpath.basename(p).lower() == base.lower()),
+                          key=lambda p: (p.count("/"), p))
+            if hits:
+                found = where + "/" + hits[0]
+                log(f"found it at '{found}'" + (f" ({len(hits)} matches, using the shallowest)" if len(hits) > 1 else ""))
+                return found
+        else:
+            log(f"expected folder '{where}' missing/unlistable on '{remote(remote_name)}'; will search whole drive")
+
+    # Last resort: the file may be stored in a different folder on this same Mega.
+    r = rclone("lsf", rp("", remote_name), "-R", "--files-only", "--max-depth", "8", timeout=180, attempts=2)
+    if r.returncode == 0:
+        hits = sorted((p for p in r.stdout.splitlines() if posixpath.basename(p).lower() == base.lower()),
+                      key=lambda p: (p.count("/"), p))
+        if hits:
+            log(f"found it on the whole drive at '{hits[0]}'" +
+                (f" ({len(hits)} matches, using the shallowest)" if len(hits) > 1 else ""))
+            return hits[0]
+
+    top = rclone("lsf", rp("", remote_name), "--max-depth", "1", timeout=90, attempts=2)
+    names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
+    raise RuntimeError(f"'{base}' is not on rclone remote '{remote(remote_name)}'. "
+                       f"Top level of that remote has: {', '.join(top.stdout.split()[:25]) or '(nothing)'}. "
+                       f"Remotes in the RCLONE_CONF secret: {names}. Check the configured remote/account and filename.")
+
+
+def mega_get(remote_path, local, remote_name=None):
+    os.makedirs(os.path.dirname(local) or ".", exist_ok=True)
+    r = rclone("copyto", rp(remote_path, remote_name), local, "--stats", "10s", "--stats-one-line", timeout=900)
+    if r.returncode != 0 or not os.path.exists(local):
+        raise RuntimeError(f"download of '{remote_path}' failed: " + tail(r))
+    log(f"downloaded {remote_path} ({os.path.getsize(local) / 1e6:.1f} MB)")
+    return local
+
+
+def mega_put(local, remote_path, retries=3, remote_name=None):
+    r = rclone("copyto", local, rp(remote_path, remote_name), timeout=600)
+    return r.returncode == 0, (r.stderr or "") + (r.stdout or "")
+
+
+def backup_name():
+    safe = re.sub(r"[^A-Za-z0-9._@-]", "_", os.environ.get("BSKY_USER", ""))
+    return f"{os.environ.get('CHOICE', '')} - {safe}.session.tar.zst"
+
+
+# ============================================================ commands: accounts / device
+def is_blocked(row):
+    n = norm_status(row.get("status"))
+    return any(k in n for k in ("wrongpassword", "suspended", "2fa"))
+
+
+def cmd_pending(a):
+    _, _, rows = accounts()
+    out, skipped = [], 0
+    for r in rows:
+        done = norm_status(r["status"]) == "loggedin"
+        if a.mode == "loggedin":
+            if done:
+                out.append(r["_row"])
+        elif not done:
+            if is_blocked(r) and not a.include_blocked:
+                skipped += 1
+            else:
+                out.append(r["_row"])
+    if a.limit > 0:
+        out = out[:a.limit]
+    log(f"{len(rows)} account(s), {len(out)} selected ({a.mode}), {skipped} skipped (wrong password / suspended / 2FA)")
+    print(json.dumps(out))
+    gh_output("rows", json.dumps(out))
+
+
+def cmd_groups(a):
+    """Chunk pending/loggedin rows into groups of N; prints JSON list of lists."""
+    _, _, rows = accounts()
+    out, skipped = [], 0
+    for r in rows:
+        done = norm_status(r["status"]) == "loggedin"
+        if a.mode == "loggedin":
+            if done:
+                out.append(r["_row"])
+        elif not done:
+            if is_blocked(r) and not a.include_blocked:
+                skipped += 1
+            else:
+                out.append(r["_row"])
+    if a.limit > 0:
+        out = out[:a.limit]
+    size = max(1, a.group_size)
+    groups = [out[i:i + size] for i in range(0, len(out), size)]
+    log(f"{len(rows)} account(s), {len(out)} selected, {len(groups)} group(s) of {size}, {skipped} skipped")
+    print(json.dumps(groups))
+    gh_output("groups", json.dumps(groups))
+
+
+def cmd_row(a):
+    _, _, rows = accounts()
+    r = next((x for x in rows if x["_row"] == a.row), None)
+    if not r:
+        die(f"sheet row {a.row} has no username")
+    if r["password"]:
+        print(f"::add-mask::{r['password']}")
+    dev = r["device"]
+    if dev not in DEVICES:
+        if a.restore:
+            die(f"row {a.row}: no valid device in the sheet, cannot find its session backup")
+        if dev:
+            log(f"WARNING: unknown device '{dev}' in the sheet, choosing another")
+        dev = a.device if a.device in DEVICES else random.choice(list(DEVICES))
+    p = list(DEVICES[dev])
+    if os.environ.get("BUILD_OVERRIDE", "").strip():
+        p[4] = os.environ["BUILD_OVERRIDE"].strip()
+    env_set("BSKY_ROW", a.row)
+    env_set("BSKY_USER", r["username"])
+    # Account-specific bio/profile link from Credentials; no URL needed in PostPlan.
+    env_set("BSKY_LINK", pick(r, "bio_link", "profile_link", "website", "link", "url"))
+    env_set("BSKY_HASHTAGS", pick(r, "hashtags", "tags", "tag"))
+    env_set("BSKY_PASS", r["password"])
+    env_set("CHOICE", dev)
+    for k, v in zip(DEVICE_VARS, p):
+        env_set(k, v)
+    log(f"row {a.row}: status='{r['status']}' device='{dev}' (build {p[4]})")
+
+
+def cmd_row_env(a):
+    """Like `row`, but writes a KEY=VALUE file to --out for `source` inside a loop.
+    This is required when several rows run in the SAME job (GITHUB_ENV is only
+    read by subsequent steps, not by the same shell)."""
+    _, _, rows = accounts()
+    r = next((x for x in rows if x["_row"] == a.row), None)
+    if not r:
+        die(f"sheet row {a.row} has no username")
+    dev = r["device"]
+    if dev not in DEVICES:
+        if a.restore:
+            die(f"row {a.row}: no valid device in the sheet, cannot find its session backup")
+        if dev:
+            log(f"WARNING: unknown device '{dev}' in the sheet, choosing another")
+        dev = a.device if a.device in DEVICES else random.choice(list(DEVICES))
+    p = list(DEVICES[dev])
+    if os.environ.get("BUILD_OVERRIDE", "").strip():
+        p[4] = os.environ["BUILD_OVERRIDE"].strip()
+    vals = {
+        "BSKY_ROW": a.row,
+        "BSKY_USER": r["username"],
+        "BSKY_PASS": r["password"],
+        "BSKY_LINK": pick(r, "bio_link", "profile_link", "website", "link", "url"),
+        "BSKY_HASHTAGS": pick(r, "hashtags", "tags", "tag"),
+        "CHOICE": dev,
+        **dict(zip(DEVICE_VARS, p)),
+    }
+    lines = []
+    for k, v in vals.items():
+        # single-quote safe for bash: ' -> '\''
+        q = str(v).replace("'", "'\"'\"'")
+        lines.append(f"export {k}='{q}'")
+    write_text(a.out, "\n".join(lines) + "\n")
+    log(f"row {a.row}: wrote env to {a.out} (device={dev}, build {p[4]})")
+
+
+# ============================================================ commands: Mega fetch
+def cmd_fetch(a):
+    setup_rclone()
+    backup_remote = os.environ.get("MEGA_BACKUP_REMOTE", "mega1")
+    if a.session:
+        name = backup_name()
+        env_set("BACKUP_NAME", name)
+        r = rclone("lsf", rp(BACKUP_DIR, backup_remote), "--files-only", timeout=300)
+        have = r.stdout.splitlines() if r.returncode == 0 else []
+        log(f"backups in {BACKUP_DIR}/: {have or '(none)'}")
+        if name not in have:
+            log(f"no backup named '{name}'")
+            gh_output("exists", "false")
+            return
+        gh_output("exists", "true")
+        mega_get(f"{BACKUP_DIR}/{name}", SESSION, backup_remote)
+    try:
+        zip_path = mega_get(mega_find(APK_ZIP, remote_name=backup_remote), "apk/bluesky-backup.zip", backup_remote)
+    except RuntimeError as e:
+        die(str(e))
+    with zipfile.ZipFile(zip_path) as z:
+        z.extractall("apk/bluesky")
+    for p in glob.glob("apk/bluesky/**/*", recursive=True):
+        if p.endswith((".apk", "version.txt")):
+            print("  ", p)
+
+
+# ============================================================ commands: PostPlan / Settings
+POSTPLAN_TAB, SETTINGS_TAB = "PostPlan", "Settings"
+IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp")
+VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm")
+DEFAULT_SETTINGS = [
+    ["images_percent", "30", "Share of posts that are images (only the ratio to videos_percent matters)"],
+    ["videos_percent", "70", "Share of posts that are videos"],
+    ["posts_per_account", "5", "Posts per account per run (the workflow input max_videos overrides this when not 0)"],
+    ["LINK_PERCENTAGE", "0", "Percentage of posts that include the account link from Credentials (bio_link/profile_link/website/link/url) in their caption (0-100)"],
+    ["AUTO_CAPTIONS_ENABLED", "TRUE", "Generate a caption from the Description tab for each image/video post (TRUE/FALSE)"],
+    ["hashtags_source", "credentials", "Hashtags to append: credentials (each account's Credentials.hashtags), postplan (PostPlan.hashtags), both, or none"],
+    ["HASHTAG_POST_PERCENTAGE", "100", "Percentage of posts that include hashtags (0 = no hashtags, 100 = every post)"],
+]
+
+
+def kind_of(name):
+    n = (name or "").lower()
+    return "image" if n.endswith(IMAGE_EXT) else "video" if n.endswith(VIDEO_EXT) else ""
+
+
+def _int(v, default):
+    try:
+        return max(0, int(float(str(v).strip().rstrip("%"))))
+    except (ValueError, TypeError):
+        return default
+
+
+def load_settings():
+    import gspread
+    b = book()
+    try:
+        ws = retry(b.worksheet, SETTINGS_TAB)
+    except gspread.WorksheetNotFound:
+        ws = retry(b.add_worksheet, SETTINGS_TAB, 20, 3)
+        retry(ws.update, range_name="A1", values=[["Setting", "Value", "Notes"]] + DEFAULT_SETTINGS)
+        log("created the Settings tab with default values")
+    values = retry(ws.get_all_values)
+    present = {canon(r[0]) for r in values[1:] if r and r[0].strip()}
+    missing_defaults = [row for row in DEFAULT_SETTINGS if canon(row[0]) not in present]
+    if missing_defaults:
+        retry(ws.append_rows, missing_defaults, value_input_option="RAW")
+        log("added missing Settings rows:", [row[0] for row in missing_defaults])
+        values = retry(ws.get_all_values)
+    raw = {canon(r[0]): (r[1] if len(r) > 1 else "") for r in values[1:] if r and r[0].strip()}
+    return {"images_percent": _int(raw.get("images_percent"), 30),
+            "videos_percent": _int(raw.get("videos_percent"), 70),
+            "posts_per_account": _int(raw.get("posts_per_account"), 5),
+            "LINK_PERCENTAGE": min(100, _int(raw.get("link_percentage"), 0)),
+            "AUTO_CAPTIONS_ENABLED": str(raw.get("auto_captions_enabled", "true")).strip().lower() in ("1", "true", "yes", "on"),
+            "hashtags_source": str(raw.get("hashtags_source", "credentials")).strip().lower() or "credentials",
+            "HASHTAG_POST_PERCENTAGE": min(100, _int(raw.get("hashtag_post_percentage"), 100))}
+
+
+def plan_types(n, img_pct, vid_pct):
+    total = img_pct + vid_pct
+    if n <= 0 or total <= 0:
+        return []
+    n_img = round(n * img_pct / total)
+    kinds = ["image"] * n_img + ["video"] * (n - n_img)
+    random.shuffle(kinds)
+    return kinds
+
+
+def _plan():
+    ws = retry(book().worksheet, POSTPLAN_TAB)
+    vals = retry(ws.get_all_values)
+    if not vals:
+        die("PostPlan tab is empty")
+    col = {}
+    for i, h in enumerate(vals[0]):
+        col.setdefault(canon(h), i + 1)
+    missing = [c for c in ("file_name", "status") if c not in col]
+    if missing:
+        die(f"PostPlan tab is missing column(s) {missing} (found: {vals[0]})")
+    return ws, vals, col
+
+
+def _cell(vals, i, c):
+    if not c:
+        return ""
+    r = vals[i]
+    return (r[c - 1] if c - 1 < len(r) else "").strip()
+
+
+def is_open(status):
+    s = canon(status)
+    return s in ("", "pending", "new", "todo", "ready", "not_posted_retry") or (os.environ.get("RETRY_FAILED") == "true" and s == "failed")
+
+
+
+CAPTION_HISTORY_TAB = "CaptionHistory"
+CAPTION_HISTORY_LIMIT = 10000
+CAPTION_SIMILARITY = 0.82
+CAPTION_LINK_MARKER = re.compile(r"(?i)\[(?:your\s+)?link\]|\{(?:your\s+)?link\}")
+
+
+# Caption readability helpers adapted from the user's shorten.py.
+_CAPTION_EMOJI = r"[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]"
+_CAPTION_ONE_EMOJI = (
+    r"[\U0001F000-\U0001F3FA\U0001F400-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]"
+    r"[\U0001F3FB-\U0001F3FF\uFE0F]*"
+    r"(?:\u200D.[\U0001F3FB-\U0001F3FF\uFE0F]*)*"
+)
+_CAPTION_EMOJI_LIST = re.compile(
+    rf":\s*(?={_CAPTION_EMOJI})(.+?)(?=\s*[.!?]|\s+so\s+(?:send|message|come|join)\b|$)[.!?]?",
+    re.DOTALL,
+)
+
+
+def _caption_fix_grammar(text):
+    """Normalize HTML/fancy Unicode and repair recurring grammar/punctuation issues."""
+    text = unicodedata.normalize("NFKC", html.unescape(text or ""))
+    text = re.sub(r"(?<!\.)\.\.(?!\.)", "...", text)
+    text = re.sub(r"\s+(\.\.\.)", r"\1", text)
+    text = re.sub(r"(?i)\bwith dirty mind\b", "with a dirty mind", text)
+    text = re.sub(r"(?i)\bsex ?tape\b", "SEX TAPE", text)
+    text = re.sub(r"(?i)\bvip\b(?!\w)", "VIP", text)
+    text = re.sub(r"\bi\b", "I", text)
+    text = re.sub(r"(?i)\bim\b", "I’m", text)
+    text = re.sub(r"(?i)\blets be\b", "let’s be", text)
+    text = re.sub(r"(?<![,.!?])\s+but (?=I\b)", ", but ", text)
+    text = re.sub(r"(?<![.!?])\s+so (?=(?:send|message|come|join)\b)", ". So ", text, flags=re.I)
+    text = re.sub(r"\b(send me a message) and\b", r"\1, and", text, flags=re.I)
+    text = re.sub(r"(SEX TAPE)\s+(?=I[’']m\b)", r"\1!\n", text)
+    text = re.sub(r"(let’s be\s+friends)(?![.!?])", r"\1!", text, flags=re.I)
+    text = re.sub(r"(?<=[a-z,])[ \t]*\n[ \t]*(?=[a-z&])", " ", text)
+    return text
+
+
+def _caption_format_emoji_lists(text):
+    def repl(match):
+        items = " ".join(match.group(1).split())
+        items = re.sub(rf"\s*({_CAPTION_ONE_EMOJI})\s*", r"\n\1 ", items)
+        items = re.sub(rf"\s*\n({_CAPTION_ONE_EMOJI}) (?=&|and\b)", r" \1 ", items)
+        return ":\n" + items.strip() + ".\n"
+    return _CAPTION_EMOJI_LIST.sub(repl, text)
+
+
+def _caption_readable(text):
+    """Repair grammar and split run-ons while keeping emoji-led list items readable."""
+    text = _caption_format_emoji_lists(_caption_fix_grammar(text))
+    # Normalize literal escaped line breaks pasted into sheets or AI descriptions.
+    text = text.replace(r"\r", " ").replace(r"\n", " ").replace(r"\N", " ")
+    lines = []
+    for raw in text.splitlines():
+        raw = re.sub(r"\s+", " ", raw).strip()
+        if not raw:
+            if lines and lines[-1] != "":
+                lines.append("")
+            continue
+        if re.match(_CAPTION_ONE_EMOJI, raw):
+            lines.append(raw)
+            continue
+        parts = re.split(r"(?<=[.!?…])\s+|(?<=" + _CAPTION_EMOJI + r")(?!"+_CAPTION_EMOJI+r")\s*(?=\S)", raw)
+        for part in parts:
+            part = part.strip()
+            if part and any(ch.isalnum() for ch in part):
+                lines.append(part)
+    return "\n".join(lines).strip()
+
+
+def _caption_clean(s):
+    return re.sub(r"\s+", " ", _caption_readable(s).replace("\n", " ")).strip()
+
+def _caption_sentences(text):
+    return [s for s in re.split(r"(?<=[.!?])\s+", _caption_clean(text)) if s]
+
+
+def _caption_short_sentence(description, max_chars=110):
+    """Choose one concise source sentence; never turn a description into a paragraph."""
+    clean = _caption_clean(description)
+    sentences = _caption_sentences(clean)
+    good = [x.strip() for x in sentences if len(x.strip()) >= 25]
+    sentence = random.choice(good or sentences or [clean])
+    sentence = sentence.strip(" \t\r\n")
+    if len(sentence) > max_chars:
+        sentence = sentence[:max_chars].rsplit(" ", 1)[0]
+    sentence = sentence.strip(" ,;:-")
+    if sentence and sentence[-1] not in ".!?…":
+        sentence += "."
+    return sentence
+
+
+def _caption_split(description):
+    text = _caption_clean(description)
+    parts = re.split(r"(?<=[.!?;])\s+|\s+[—–-]\s+|\s*,\s+", text)
+    return [p.strip(" .,!?:;—–-") for p in parts if p.strip(" .,!?:;—–-")]
+
+
+def _caption_variations(description, limit=None):
+    """Generate varied captions from the whole description, preserving its meaning/content."""
+    text = _caption_clean(description)
+    parts = _caption_split(text)
+    if not text:
+        return []
+    candidates = []
+    seen = set()
+
+    def add(value):
+        value = _caption_clean(value).strip(" ,;:-")
+        key = _caption_normalize(value)
+        if value and key and key not in seen:
+            seen.add(key)
+            candidates.append(value)
+
+    # Safe wording alternatives only; don't invent facts or add unrelated claims.
+    replacements = [
+        (r"\bI am\b", "I'm"), (r"\bI’m\b", "I'm"),
+        (r"\bdo not\b", "don't"), (r"\bdon't\b", "do not"),
+        (r"\bwant to\b", "wanna"), (r"\bwanna\b", "want to"),
+        (r"\bcome and\b", "come &"), (r"\band\b", "&"),
+        (r"\bvery\b", "really"), (r"\breally\b", "very"),
+        (r"\benjoy\b", "love"), (r"\blove\b", "enjoy"),
+        (r"\bmessage me\b", "DM me"), (r"\bDM me\b", "message me"),
+        (r"\bfeel free to\b", "you can"), (r"\byou can\b", "feel free to"),
+        (r"\bhello\b", "hey"), (r"\bhey\b", "hello"),
+        (r"\bchat\b", "talk"), (r"\btalk\b", "chat"),
+        (r"\bsometimes\b", "at times"), (r"\bat times\b", "sometimes"),
+    ]
+
+    add(text)
+    # Do not shuffle clauses/sentences: that creates nonsensical captions.
+    # Generate phrasing variants from the full source and sentence permutations.
+    bases = candidates[:]
+    for base in bases:
+        for pattern, replacement in replacements:
+            if re.search(pattern, base, re.I):
+                add(re.sub(pattern, replacement, base, count=1, flags=re.I))
+                if limit is not None and len(candidates) >= limit:
+                    break
+        if limit is not None and len(candidates) >= limit:
+            break
+
+    # CTA-like ending moves and punctuation styles create additional unique full captions.
+    for base in bases:
+        add(base.rstrip(".!") + " ✨")
+        add(base.rstrip(".!") + " 💖")
+        add(base.rstrip(".!") + " 😉")
+        if limit is not None and len(candidates) >= limit:
+            break
+    random.shuffle(candidates)
+    return candidates if limit is None else candidates[:limit]
+
+def _caption_cta_styles(sentence, url):
+    """Produce distinct readable CTA+link styles; deduplication is checked on the full post."""
+    sentence = _caption_complete_cta(sentence, url)
+    if not CAPTION_LINK_MARKER.search(sentence):
+        sentence = sentence.rstrip("!.?") + ": [link]"
+    head = CAPTION_LINK_MARKER.sub("", sentence).strip(" :.!—–-→")
+    filled = CAPTION_LINK_MARKER.sub(lambda _: url, sentence)
+    styles = [filled]
+    if head:
+        variants = [
+            head, head.rstrip("!.?") + "!", head.rstrip("!.?") + ".",
+            " " .join(head.split()), "Please " + head[0].lower() + head[1:] if head else head,
+            "If you're curious, " + head[0].lower() + head[1:] if head else head,
+            "When you're ready, " + head[0].lower() + head[1:] if head else head,
+        ]
+        for h in variants:
+            h = h.strip()
+            if not h:
+                continue
+            styles.extend([
+                f"{h}: {url}", f"{h} → {url}", f"{h} —\n{url}",
+                f"{url} ← {h}", f"{h} 💌 {url}", f"{h} ✨ {url}",
+            ])
+        clauses = head.split(", ")
+        if len(clauses) > 1:
+            reverse = ", ".join(clauses[::-1])
+            styles.extend([f"{reverse}: {url}", f"{reverse} → {url}"])
+    return list(dict.fromkeys(styles))
+
+def _caption_complete_cta(text, url=""):
+    """Turn common CTA fragments into a grammatical, actionable line without adding personal claims."""
+    text = _caption_clean(text)
+    if not text:
+        return ""
+    text = re.sub(r"(?i)^\s*so\s+(send|message|come|join)\b", r"So, \1", text)
+    text = re.sub(r"(?i)\bmessage me\b", "send me a message", text)
+    text = re.sub(r"(?i)\bwanna find out more\b", "Want to find out more", text)
+    text = text[0].upper() + text[1:] if text else text
+    if not re.search(r"[.!?…]$", text):
+        text += "!"
+    return text
+
+
+def _caption_options(desc, ctas, url):
+    if ctas:
+        choices = [(desc, _caption_complete_cta(c, url)) for c in ctas]
+    else:
+        parts = _caption_sentences(desc)
+        if len(parts) < 2:
+            default_cta = "Want to know more? Take a look here: [link]" if url else "Want to chat? Send me a message."
+            return [(desc, _caption_complete_cta(default_cta, url))]
+        choices = [(" ".join(parts[:i] + parts[i + 1:]), _caption_complete_cta(parts[i], url))
+                   for i in reversed(range(len(parts)))]
+    styled = [(body, _caption_cta_styles(cta, url)) for body, cta in choices]
+    return [(body, styles[i]) for i in range(max(len(s) for _, s in styled))
+            for body, styles in styled if i < len(styles)]
+
+
+def _caption_normalize(s):
+    s = (s or "").lower()
+    s = re.sub(r"https?://\S+", "<url>", s)
+    s = re.sub(r"[^\w<>\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _caption_body(caption):
+    """Compare the entire caption, not just the first paragraph; ignore link and hashtags."""
+    caption = caption or ""
+    caption = re.sub(r"https?://\S+|share\.google/\S+", " ", caption, flags=re.I)
+    caption = re.sub(r"(?<!\w)#\w+", " ", caption)
+    return re.sub(r"\s+", " ", caption).strip()
+
+def _caption_too_similar(candidate, existing, threshold=CAPTION_SIMILARITY):
+    normalized = _caption_normalize(_caption_body(candidate))
+    for old in existing:
+        other = _caption_normalize(_caption_body(old))
+        if normalized == other or difflib.SequenceMatcher(None, normalized, other).ratio() >= threshold:
             return True
-        time.sleep(1)
-    log("package manager never answered")
     return False
 
 
-def root():
-    adb("root")
-    time.sleep(3)
+def _caption_history_sheet():
+    """Get/create shared history sheet; this persists across ephemeral GitHub runners."""
+    import gspread
+    try:
+        return retry(book().worksheet, CAPTION_HISTORY_TAB)
+    except gspread.WorksheetNotFound:
+        history = retry(book().add_worksheet, CAPTION_HISTORY_TAB, 1000, 5)
+        retry(history.update, range_name="A1", values=[["caption", "source_description", "username", "state", "created_at"]])
+        log("created CaptionHistory tab for cross-run duplicate prevention")
+        return history
 
 
-def shot(name):
-    with open(f"{OUT}/{name}.png", "wb") as f:
-        f.write(adb("exec-out", "screencap", "-p", timeout=60, binary=True))
+def _caption_history(ws=None):
+    """Read recent saved/reserved captions; runner SQLite is ephemeral, so history lives in Sheets."""
+    history = ws or _caption_history_sheet()
+    last = history.row_count
+    if last <= 1:
+        return history, []
+    first = max(2, last - CAPTION_HISTORY_LIMIT + 1)
+    values = retry(history.get, f"A{first}:E{last}")
+    captions = [r[0].strip() for r in values if r and r[0].strip()]
+    return history, captions
 
 
-def home_shot(name):
-    e = os.environ
-    w, h = int(e["SCREEN_W"]), int(e["SCREEN_H"])
-    adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
-    adb("shell", "input", "keyevent", "82")
-    adb("shell", "input", "keyevent", "KEYCODE_HOME")
-    time.sleep(3)
-    adb("shell", "input", "swipe", str(w // 2), str(h * 92 // 100), str(w // 2), str(h * 25 // 100), "300")
-    time.sleep(4)
-    shot(name)
+def _caption_mark_links(text, enabled=True):
+    """Flask Caption Studio behavior: replace pasted URLs/domains with the workflow link marker."""
+    if not enabled:
+        return text
+    pattern = r"(?<![@\w.-])(https?://|www\.)?((?:[\w-]+\.)+[A-Za-z]{2,})(?::\d+)?(?:[/?#]\S*)?"
+
+    def swap(match):
+        value = match.group().rstrip(".,!?;:)")
+        tail = match.group()[len(value):]
+        # Avoid turning a sentence boundary like 'home.Best' into a URL.
+        if not match.group(1) and not (value.rsplit(".", 1)[-1].islower() or value.rsplit(".", 1)[-1].isupper()):
+            return match.group()
+        return "[link]" + tail
+    return re.sub(pattern, swap, text)
 
 
-# ============================================================ UI helpers
-_dumps = 0
-
-
-def dump(save=None):
-    """uiautomator dump -> ElementTree root (or None). Saved copies have the password blanked out."""
-    for _ in range(3):
-        adb("shell", "uiautomator", "dump", "/sdcard/ui.xml", timeout=40)
-        x = adb("exec-out", "cat", "/sdcard/ui.xml", timeout=20)
-        if "<hierarchy" in x:
-            x = x[x.index("<hierarchy"):]
-            try:
-                root_ = ET.fromstring(x)
-            except ET.ParseError:
-                time.sleep(1)
+def description_caption(account, url_override=""):
+    """Port of the Flask Caption Studio's extractive descriptions + CTA rules, without paid AI."""
+    import gspread
+    try:
+        ws = retry(book().worksheet, "Description")
+    except gspread.WorksheetNotFound:
+        return {"caption": "", "cta": "", "source": ""}
+    rows = retry(ws.get_all_values)
+    if not rows:
+        return {"caption": "", "cta": "", "source": ""}
+    headers = [canon(x) for x in rows[0]]
+    col = next((headers.index(x) for x in ("description", "caption", "text", "template") if x in headers), 0)
+    entries = []
+    for row in rows[1:]:
+        if len(row) <= col or not row[col].strip():
+            continue
+        # Flask accepts tab-separated per-description URL overrides too.
+        for line in row[col].splitlines():
+            line = _caption_clean(line)
+            line = _caption_mark_links(line, bool(url_override or os.environ.get("BSKY_LINK", "")))
+            if not line:
                 continue
-            if save:
-                with open(f"{OUT}/{save}.xml", "w", encoding="utf-8") as f:
-                    f.write(x.replace(PASS, "***") if PASS else x)
-            return root_
-        time.sleep(1)
+            body, ctas = [], []
+            for sentence in _caption_sentences(line):
+                is_cta = CAPTION_LINK_MARKER.search(sentence) or sentence.rstrip().endswith(":")
+                (ctas if is_cta else body).append(sentence)
+            if body:
+                entries.append({"caption": " ".join(body), "ctas": ctas})
+            elif ctas and entries:
+                entries[-1]["ctas"].extend(ctas)
+            elif ctas:
+                entries.append({"caption": "", "ctas": ctas})
+    entries = [e for e in entries if e["caption"] or e["ctas"]]
+    if not entries:
+        return {"caption": "", "cta": "", "source": ""}
+
+    username = (os.environ.get("BSKY_USER", "") or account.get("username") or "").strip().lstrip("@")
+    name = pick(account, "full_name", "fullname", "display_name", "displayname", "name") or username
+    name = name.strip().strip('"').strip("'")
+    url = (url_override or os.environ.get("BSKY_LINK", "")).strip()
+    if url and not re.match(r"^https?://", url, re.I):
+        url = "https://" + url
+
+    # Use the same name / username substitutions as the Flask app.
+    def personalize(text):
+        text = re.sub(r"(?i)\[(?:your\s+)?name\]|\{(?:your\s+)?name\}", name, text)
+        text = re.sub(r"(?i)\[(?:your\s+)?full\s*name\]|\{(?:your\s+)?full\s*name\}", name, text)
+        if name:
+            intro = r'(?i)(\bmy\s+name\s+is\s+["“]?)[\w.-]{1,40}(["”]?)'
+            text = re.sub(intro, lambda m: m.group(1) + name + m.group(2), text)
+        if username:
+            text = re.sub(r"(?i)(?:https?://(?:www\.)?bsky\.app/profile/)?@?[a-z0-9][a-z0-9.-]*\.bsky\.social", "@" + username, text)
+            text = re.sub(r"(?<![\w.+-])@[\w.-]+", "@" + username, text)
+            text = re.sub(r"(?i)\[(?:your\s+)?username\]|\{(?:your\s+)?username\}", "@" + username, text)
+        return text
+
+    entries = [{"caption": personalize(e["caption"]), "ctas": [personalize(c) for c in e["ctas"]]}
+               for e in entries]
+    try:
+        history, used = _caption_history(ws)
+    except Exception as e:
+        log(f"CaptionHistory read failed; duplicate check limited to this run: {e}")
+        history, used = None, []
+    # Prefer substantial, meaningful source descriptions over tiny generic
+    # fragments (e.g. "explicit content 😈"). Randomize among good-length rows
+    # first, using short rows only when the sheet has no fuller description.
+    substantial = [e for e in entries if len(_caption_clean(e.get("caption", ""))) >= 55]
+    preferred = substantial or entries
+    random.shuffle(preferred)
+    entries = preferred + [e for e in entries if e not in preferred]
+
+    # Fixed caption structure: one short sentence, one CTA, then link and tags
+    # (assembled by phone.py). Keep sentence wording varied, but never post a paragraph.
+    for entry in entries:
+        desc, ctas = entry["caption"], entry["ctas"]
+        if not desc:
+            continue
+        body = _caption_short_sentence(desc, 170)
+        cta = _caption_complete_cta(ctas[0], url) if ctas else ""
+        for candidate in _caption_variations(body):
+            caption = CAPTION_LINK_MARKER.sub(lambda _: url, candidate) if url else candidate
+            full = caption + (" " + cta if cta else "") + (" " + url if url else "")
+            if not _caption_too_similar(full, used):
+                return {"caption": caption.strip(), "cta": cta.strip(), "source": desc}
+
+    # History exhausted: retain the same one-sentence layout and real source wording.
+    fallback = random.choice(entries)
+    desc = fallback.get("caption", "").strip()
+    body = _caption_short_sentence(desc, 170)
+    ctas = fallback.get("ctas", [])
+    cta = _caption_complete_cta(ctas[0], url) if ctas else ""
+    caption = CAPTION_LINK_MARKER.sub(lambda _: url, body) if url else body
+    log("caption uniqueness fallback: using one short source sentence in the fixed layout")
+    return {"caption": caption, "cta": cta, "source": desc}
+
+
+def reserve_caption(item):
+    """Reserve generated caption in shared Google Sheet history to reduce parallel-run duplicates."""
+    caption = (item.get("caption") or "").strip()
+    cta = (item.get("cta") or "").strip()
+    full = caption if not cta else caption + "\n\n" + cta
+    if not full:
+        return
+    try:
+        history = _caption_history_sheet()
+        retry(history.append_row, [full, item.get("caption_source", ""), os.environ.get("BSKY_USER", ""),
+                                   "claimed", time.strftime("%Y-%m-%d %H:%M:%S")], value_input_option="RAW")
+    except Exception as e:
+        log(f"CaptionHistory reserve failed: {e}")
+
+
+
+def claim(kind):
+    """Write 'claimed|user|token' into Status of one open row of this kind and read it back, so parallel jobs
+    never post the same row. Returns a dict or None."""
+    user = os.environ.get("BSKY_USER", "")
+    mark = f"claimed|{user}|{os.environ.get('RUN_TOKEN') or os.getpid()}"
+    for _ in range(8):
+        ws, vals, col = _plan()
+        cands = [i for i in range(1, len(vals))
+                 if kind_of(_cell(vals, i, col["file_name"])) == kind and is_open(_cell(vals, i, col["status"]))]
+        if not cands:
+            return None
+        i = random.choice(cands[:10])
+        row = i + 1
+        if not is_open(retry(ws.cell, row, col["status"]).value or ""):
+            continue
+        retry(ws.update_cell, row, col["status"], mark)
+        time.sleep(3 + random.random() * 2)
+        if (retry(ws.cell, row, col["status"]).value or "").strip() == mark:
+            # Prefer this posting account's Credentials bio link over any PostPlan URL.
+            account_link = os.environ.get("BSKY_LINK", "").strip()
+            plan_link = _cell(vals, i, col.get("link_url") or col.get("link") or col.get("url"))
+            account = my_row(accounts()[2]) or {}
+            cfg = load_settings()
+            generated = description_caption(account, account_link or plan_link) if cfg.get("AUTO_CAPTIONS_ENABLED") else {"caption": "", "cta": "", "source": ""}
+            caption = generated.get("caption", "") or _cell(vals, i, col.get("caption"))
+            cta = generated.get("cta", "")
+            plan_tags = _cell(vals, i, col.get("hashtags"))
+            account_tags = pick(account, "hashtags", "tags", "tag")
+            tag_source = cfg.get("hashtags_source", "credentials")
+            if tag_source == "postplan":
+                selected_tags = plan_tags
+            elif tag_source == "both":
+                selected_tags = " ".join(x for x in (account_tags, plan_tags) if x)
+            elif tag_source == "none":
+                selected_tags = ""
+            else:
+                selected_tags = account_tags
+            item = {"row": row, "kind": kind, "file_name": _cell(vals, i, col["file_name"]),
+                    "caption": caption, "cta": cta, "caption_source": generated.get("source", ""),
+                    "hashtags": selected_tags, "hashtags_source": tag_source,
+                    "link_url": account_link or plan_link,
+                    "mega_account": _cell(vals, i, col.get("mega_account") or col.get("mega_remote") or col.get("remote"))}
+            if generated.get("caption"):
+                reserve_caption(item)
+            return item
     return None
 
 
-def snap(name):
-    shot(name)
-    return dump(name)
-
-
-F3, FT = ("text", "content-desc", "resource-id"), ("text", "content-desc")
-
-
-def find(root_, pat, fields=F3):
-    """Matching nodes of a dump root (or of a list of nodes)."""
-    if root_ is None:
-        return []
-    rx = re.compile(pat, re.I)
-    nodes = root_.iter("node") if hasattr(root_, "iter") else root_
-    return [n for n in nodes if any(rx.search(n.get(f) or "") for f in fields)]
-
-
-def best(lst):
-    """Clickable node first, else the first one, else None. NOTE: an XML node without children is falsy,
-    so always test the result with `is not None`, never with `if node:`."""
-    return next((n for n in lst if n.get("clickable") == "true"), lst[0] if lst else None)
-
-
-def center(n):
-    x1, y1, x2, y2 = map(int, re.findall(r"\d+", n.get("bounds") or "0 0 0 0"))
-    return (x1 + x2) // 2, (y1 + y2) // 2
-
-
-def tap(n):
-    x, y = center(n)
-    adb("shell", "input", "tap", str(x), str(y))
-
-
-def type_text(value):
-    """Type login credentials using Android's input command; escape its special text tokens."""
-    value = str(value)
-    # adb shell input text interprets %s as a space; escape literal percent first.
-    value = value.replace("%", "%25").replace(" ", "%s")
-    adb("shell", "input", "text", value, timeout=30)
-
-
-def ensure_unicode_ime():
-    """Install and activate ADBKeyboard, accounting for Android 16 IME list format."""
-    apk = os.path.join(os.getcwd(), "ADBKeyboard.apk")
-    ime_id = "com.android.adbkeyboard/.AdbIME"
-    package = "com.android.adbkeyboard"
-    if not os.path.isfile(apk):
-        raise RuntimeError("ADBKeyboard.apk missing; workflow must download it before emulator launch")
-    adb("shell", "pm", "uninstall", package, timeout=60)
-    rc, out, err = adb_rc("install", "-r", "-t", apk, timeout=180)
-    if rc != 0 or "Success" not in out:
-        raise RuntimeError("ADBKeyboard install failed: " + (err or out)[-500:])
-    # Android 16 ADBKeyboard v2.5-dev may appear as '/0/com.android.adbkeyboard'
-    # in the full IME list, while the short list omits it.
-    short_list = full_list = ""
-    for _ in range(30):
-        short_list = adb("shell", "ime", "list", "-s", timeout=30)
-        full_list = adb("shell", "ime", "list", "-a", timeout=30)
-        if ime_id in short_list or package in full_list:
-            break
-        time.sleep(1)
-    else:
-        services = adb("shell", "dumpsys", "package", package, timeout=30)
-        raise RuntimeError("ADBKeyboard absent from IME registry. short="
-                           + short_list[-400:] + "; full=" + full_list[-600:]
-                           + "; services=" + services[-1200:])
-    rc, out, err = adb_rc("shell", "ime", "enable", ime_id, timeout=30)
-    if rc != 0:
-        raise RuntimeError("ADBKeyboard enable failed: " + (err or out)[-600:]
-                           + "; ime list -a=" + full_list[-600:])
-    rc, out, err = adb_rc("shell", "ime", "set", ime_id, timeout=30)
-    if rc != 0:
-        raise RuntimeError("ADBKeyboard set failed: " + (err or out)[-600:]
-                           + "; ime list -a=" + full_list[-600:])
-    selected = adb("shell", "settings", "get", "secure", "default_input_method").strip()
-    if selected != ime_id:
-        raise RuntimeError("ADBKeyboard selection verification failed; default_input_method="
-                           + selected + "; expected=" + ime_id)
-    log("ADBKeyboard registered, enabled and selected")
-
-
-def paste_text_unicode(text):
-    """Inject full UTF-8 caption with the keyboard's base64 broadcast, not adb input text."""
-    encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
-    rc, out, err = adb_rc("shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", encoded, timeout=60)
-    if rc != 0 or "Broadcast completed" not in out:
-        raise RuntimeError("Unicode caption paste failed: " + (err or out)[-300:])
-    log(f"Unicode caption paste sent ({len(text)} chars, {len(text.encode('utf-8'))} UTF-8 bytes)")
-
-
-def verify_composer_caption(expected, link_url=""):
-    """Read the actual EditText inside the open composer and fail safely on mismatch."""
-    root_ = dump(save="caption_verify")
-    nodes = [n for n in composer_nodes(root_) if "composerTextInput" in (n.get("resource-id") or "")]
-    if not nodes:
-        shot("caption_verify_missing_field")
-        raise RuntimeError("Composer EditText not found inside composePostView; UI dump saved")
-    actual = nodes[0].get("text") or ""
-    exact = actual == expected
-    expected_link_text = re.sub(r"^https?://", "", link_url, flags=re.I)
-    link_ok = not expected_link_text or expected_link_text in actual
-    emoji_expected = any(ord(ch) > 0xFFFF for ch in expected)
-    emoji_ok = not emoji_expected or any(ord(ch) > 0xFFFF for ch in actual)
-    log(f"composer readback: exact={exact}, full_link={link_ok}, emoji_present={emoji_ok}, chars={len(actual)}, field={actual[:60]!r}")
-    if not exact or not link_ok or not emoji_ok:
-        shot("caption_verify_mismatch")
-        raise RuntimeError("Composer text differs from generated caption; refusing to post (caption_verify.xml and screenshot saved)")
-    return actual
-
-
-def tap_xy(x, y):
-    adb("shell", "input", "tap", str(int(x)), str(int(y)))
-
-
-def set_geo():
-    """Fake GPS fix (GEO_LAT / GEO_LON, default Toronto). Bluesky's Age Assurance wall guesses the region from the
-    runner's IP (often Texas); its 'update location via GPS' link then uses this fix instead."""
-    lat, lon = os.environ.get("GEO_LAT", "43.6532"), os.environ.get("GEO_LON", "-79.3832")
-    for p in ("ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION"):
-        adb("shell", "pm", "grant", PKG, f"android.permission.{p}")
-    adb("shell", "settings", "put", "secure", "location_mode", "3")
-    rc, out, err = adb_rc("emu", "geo", "fix", lon, lat)
-    log(f"GPS fix set to lat {lat}, lon {lon}" if rc == 0 else f"WARNING: could not set GPS fix: {(err or out)[-120:]}")
-
-
-def launch():
-    adb("shell", "monkey", "-p", PKG, "-c", "android.intent.category.LAUNCHER", "1")
-
-
-def is_edit(n):
-    return (n.get("class") or "").endswith("EditText")
-
-
-def keyboard_shown():
-    out = adb("shell", "dumpsys", "input_method", timeout=30)
-    return "mInputShown=true" in out or "mIsInputViewShown=true" in out
-
-
-def wait_for(pat, timeout=30, fields=F3):
-    end = time.time() + timeout
-    while time.time() < end:
-        r = dump()
-        hits = find(r, pat, fields)
-        if hits:
-            return hits
-        for n in find(r, r"permission_allow_(foreground_button|all_button)|^Allow$|^While using the app$"):
-            tap(n); time.sleep(1)
-            break
-        time.sleep(1.5)
-    return []
-
-
-def list_buttons(r):
-    seen = [f"desc={n.get('content-desc')!r} text={n.get('text')!r} id={n.get('resource-id')!r}"
-            for n in (r.iter("node") if r is not None else [])
-            if n.get("clickable") == "true" and (n.get("content-desc") or n.get("text") or n.get("resource-id"))]
-    log("clickable elements on screen:\n    " + "\n    ".join(seen[:40]))
-
-
-# ============================================================ install + spoof
-def install_app():
-    if not wait_ready():
-        raise RuntimeError("emulator not ready")
-    log("Android SDK", adb("shell", "getprop", "ro.build.version.sdk").strip(),
-        "| ABIs", adb("shell", "getprop", "ro.product.cpu.abilist").strip())
-    apks = sorted(glob.glob("apk/bluesky/**/*.apk", recursive=True))
-    if not apks:
-        raise RuntimeError("no .apk found in apk/bluesky (is the zip layout what you expect?)")
-    d = os.path.dirname(apks[0])
-    apks = sorted(glob.glob(d + "/*.apk"))
-    log(f"installing {len(apks)} apk file(s) from {d}")
-    cmd = ["install", "-r", "-g", apks[0]] if len(apks) == 1 else ["install-multiple", "-r", "-g", *apks]
-    rc, out, err = adb_rc(*cmd, timeout=600)
-    if rc != 0 or "Success" not in out:
-        raise RuntimeError("adb install failed: " + (err or out)[-300:])
-    if PKG not in adb("shell", "pm", "list", "packages"):
-        raise RuntimeError("Bluesky not installed")
-    log("Bluesky installed")
-    time.sleep(10)
-    home_shot("bluesky_installed_icon")
-
-
-def spoof_device():
-    e = os.environ
-    market, model, brand, manuf = e["DEVICE_MARKET"], e["DEVICE_MODEL"], e["DEVICE_BRAND"], e["DEVICE_MANUF"]
-    build, pname, code = e["DEVICE_BUILD"], e["DEVICE_PNAME"], e["DEVICE_CODE"]
-    fp = f"{brand}/{pname}/{code}:13/TP1A.220624.014/{build}:user/release-keys"
-    q = lambda s: re.sub(r"([\\|&])", r"\\\1", s.replace("'", ""))      # safe inside sed 's|..|..|'
-    P = r"ro\.product\.([a-z_]+\.)?"
-    subs = [(P + "model", model), (P + "brand", brand), (P + "manufacturer", manuf), (P + "name", pname),
-            (P + "device", code), (P + "marketname", market), (r"ro\.build\.display\.id", build),
-            (r"ro\.build\.fingerprint", fp), (r"ro\.build\.description", f"{pname}-user 13 TP1A.220624.014 {build} release-keys")]
-    sed = " ".join(f"-e 's|^({k})=.*|\\1={q(v)}|'" for k, v in subs)
-    script = (
-        "for f in $(find /system /system_ext /product /vendor /odm -maxdepth 3 -type f -name build.prop 2>/dev/null); do\n"
-        f"  sed -i -E {sed} \"$f\"\n"
-        "done\n"
-        f"grep -q '^ro\\.product\\.marketname=' /system/build.prop || echo 'ro.product.marketname={q(market)}' >> /system/build.prop\n")
-    log(f"spoofing: {market} / {model} / {brand} / {manuf} / build {build}")
-    root()
-    adb("disable-verity")
-    adb("reboot")
-    if not wait_ready():
-        raise RuntimeError("emulator did not come back after disable-verity")
-    root()
-    rc, _, err = adb_rc("remount")
-    if rc != 0:
-        raise RuntimeError("adb remount failed: " + err[-200:])
-    with open("/tmp/patch.sh", "w") as f:
-        f.write(script)
-    adb("push", "/tmp/patch.sh", "/data/local/tmp/patch.sh")
-    adb("shell", "sh", "/data/local/tmp/patch.sh")
-    adb("reboot")
-    if not wait_ready():
-        raise RuntimeError("emulator did not come back after patching build.prop")
-    got = adb("shell", "getprop", "ro.product.model").strip()
-    if got != model:
-        raise RuntimeError(f"model is '{got}', expected '{model}'")
-    log("spoof OK:", got, adb("shell", "getprop", "ro.product.brand").strip(), adb("shell", "getprop", "ro.build.display.id").strip())
-    adb("shell", "wm", "size", f"{e['SCREEN_W']}x{e['SCREEN_H']}")
-    adb("shell", "wm", "density", e["SCREEN_DPI"])
-    if PKG not in adb("shell", "pm", "list", "packages"):
-        raise RuntimeError("Bluesky missing after spoof")
-    home_shot("bluesky_after_spoof")
-
-
-def reset_app():
-    """Log the previous account out completely before the next one runs.
-
-    Uninstalling removes the app's private data (session tokens, account cache, notification state),
-    its granted permissions and its external files. Media pushed for the last post is deleted too, so
-    nothing from account A can be read by account B in the same emulator.
-    """
-    log(f"== clearing all traces of {PKG} ==")
-    adb("shell", "am", "force-stop", PKG, timeout=60)
-    adb_rc("uninstall", PKG, timeout=180)
-    adb("shell", "rm", "-rf",
-        f"/data/data/{PKG}", f"/data/user/0/{PKG}", f"/data/user_de/0/{PKG}",
-        f"/sdcard/Android/data/{PKG}", f"/sdcard/Android/media/{PKG}", f"/sdcard/Android/obb/{PKG}",
-        "/data/local/tmp/session.tar", "/data/local/tmp/patch.sh", timeout=180)
-    adb("shell", "rm", "-rf", "/sdcard/Movies/post.mp4", "/sdcard/Pictures/post.jpg",
-        "/sdcard/Download/post.mp4", "/sdcard/Download/post.jpg", timeout=120)
-    adb("shell", "sync")
-    if PKG in adb("shell", "pm", "list", "packages", timeout=60):
-        raise RuntimeError("Bluesky is still installed after the reset")
-    log("app data, permissions, external files and pushed media cleared")
-
-
-def spoof_if_needed():
-    """Apply the account's own device profile, but skip the two reboots when it is already running."""
-    e = os.environ
-    current = adb("shell", "getprop", "ro.product.model").strip()
-    if current == e["DEVICE_MODEL"]:
-        adb("shell", "wm", "size", f"{e['SCREEN_W']}x{e['SCREEN_H']}")
-        adb("shell", "wm", "density", e["SCREEN_DPI"])
-        log(f"device profile already matches ({current}); screen set to {e['SCREEN_W']}x{e['SCREEN_H']}")
-        return
-    spoof_device()
-
-
-# ============================================================ session pack / restore
-def session_pack(out, min_size=2048):
-    """Only the app's private data (the logged-in session), a few MB instead of the whole emulator."""
-    root()
-    if not wait_ready():
-        raise RuntimeError("emulator not ready for session backup")
-    adb("shell", "am", "force-stop", PKG)
-    adb("shell", "sync")
-    if not adb("shell", f"ls /data/data/{PKG}").strip():
-        raise RuntimeError(f"/data/data/{PKG} not readable (is adb root working?)")
-    tar = adb("exec-out", f"tar -cf - -C /data/data --exclude={PKG}/cache --exclude={PKG}/code_cache {PKG}",
-              timeout=600, binary=True)
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    subprocess.run(["zstd", "-q", "-3", "-f", "-o", out], input=tar, check=True)
-    size = os.path.getsize(out)
-    log(f"session archive: {size} bytes ({out})")
-    if size < min_size:
-        os.remove(out)
-        raise RuntimeError("session archive is empty/too small")
-
-
-def session_restore():
-    root()
-    if not wait_ready():
-        raise RuntimeError("emulator not ready after adb root")
-    adb("shell", "am", "force-stop", PKG)
-    uid = adb("shell", "stat", "-c", "%u", f"/data/data/{PKG}").strip()
-    if not uid.isdigit():
-        raise RuntimeError("cannot read the app uid")
-    tar = subprocess.run(["zstd", "-dc", sess()], capture_output=True, check=True).stdout
-    with open("/tmp/session.tar", "wb") as f:
-        f.write(tar)
-    adb("push", "/tmp/session.tar", "/data/local/tmp/session.tar", timeout=300)
-    rc, _, err = adb_rc("shell", f"rm -rf /data/data/{PKG}/* && tar -xf /data/local/tmp/session.tar -C /data/data "
-                                 f"&& rm -f /data/local/tmp/session.tar", timeout=300)
-    if rc != 0:
-        raise RuntimeError("extracting the session failed: " + err[-200:])
-    adb("shell", f"chown -R {uid}:{uid} /data/data/{PKG} && restorecon -R /data/data/{PKG}")
-    adb("shell", "sync")
-    log(f"session restored into /data/data/{PKG} (uid {uid})")
-
-
-def session_save_back():
-    """Bluesky rotates tokens, so put the refreshed session back on Mega for the next run."""
-    name = os.environ.get("BACKUP_NAME")
-    if not (name and shutil.which("rclone")):
-        return
-    try:
-        session_pack("session/new-session.tar.zst", min_size=50000)
-    except Exception as e:
-        return log(f"WARNING: new session archive not usable ({e}) - Mega backup left unchanged")
-    ops.mega_put(sess(), f"{ops.BACKUP_DIR}/{name}.prev", remote_name=os.environ.get("MEGA_BACKUP_REMOTE", "mega1"))
-    ok, out = ops.mega_put("session/new-session.tar.zst", f"{ops.BACKUP_DIR}/{name}", retries=5, remote_name=os.environ.get("MEGA_BACKUP_REMOTE", "mega1"))
-    log(f"session saved back to Mega as '{name}' (old one kept as .prev)" if ok else "WARNING: could not save the session back to Mega: " + out[-200:])
-
-
-# ============================================================ login (fresh, restored, or signed-out)
-TWOFA = r"2fa|two.factor|confirmation code|verification code|sign.?in code|code (has been )?sent"
-ERR_PASSWORD = r"invalid (identifier|username)|incorrect (username|password|identifier)|invalid password|wrong password|identifier or password"
-ERR_SUSPENDED = r"suspended|taken down|deactivated|account is disabled|has been banned"
-ERR_RATE = r"rate limit|too many (requests|attempts)"
-ERR_NET = r"network request failed|unable to (connect|contact)|could.?n.t connect|no internet|connection (error|failed)"
-DISMISS = r"^(Skip|Not now|Maybe later|Close|Dismiss|Done|Got it|OK|Continue|Later|No thanks)$"
-TABS = ["Home", "Search", "Notifications", "Profile", "Messages|Chat"]
-MAX_ATTEMPTS, NO_PROGRESS_SECS, BLANK_SECS, HARD_LIMIT_SECS = 3, 60, 30, 660
-
-
-def is_logged_in(nodes):
-    hits = sum(1 for t in TABS if find(nodes, rf"^(?:{t})(?:,|\s|$)", FT))
-    ids = find(nodes, r"bottomBar(Home|Search|Notifications|Profile|Messages)Btn", ("resource-id",))
-    return hits >= 3 or len(ids) >= 2 or bool(find(nodes, r"composeFAB", ("resource-id",)))
-
-
-def enter_text(node, value, verify):
-    for _ in range(2):
-        tap(node); time.sleep(1.0)
-        adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
-        adb("shell", "input", "keyevent", *["67"] * 80)
-        time.sleep(0.3)
-        type_text(value)
-        time.sleep(0.8)
-        if not verify:
-            return
-        r_ = dump()
-        if any(is_edit(n) and n.get("password") != "true" and (n.get("text") or "") == value
-               for n in (r_.iter("node") if r_ is not None else [])):
-            return
-        log("username field does not match what was typed, retrying")
-
-
-def tap_next():
-    if keyboard_shown():
-        adb("shell", "input", "keyevent", "4")
-        time.sleep(1.5)
-    btns = [n for n in find(dump(), r"^Next$|loginNextButton|^Sign in$|^Log in$|^Login$")
-            if n.get("clickable") == "true" and not is_edit(n)]
-    if btns:
-        tap(btns[-1])
-        return True
-    return False
-
-
-def finish_login(ok, tag, detail="", shot_name="logged_in"):
-    shot(shot_name if ok else "login_failed")
-    status = "logged in" if ok else ("login again" if tag == "login again" else f"failed - {tag}")
-    ops.write_text(f"{OUT}/login_status.txt", status)
-    ops.write_text(f"{OUT}/login_reason.txt", detail or tag)
-    if not ok:
-        ops.write_text(f"{OUT}/focus.txt", adb("shell", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", timeout=30))
-    log(("logged in" if ok else f"failed - {tag}"), f"({detail or tag})")
-    return ok
-
-
-def login(shot_name="logged_in", stop_if_signed_out=False):
-    """True when the app ends up logged in. Handles: already logged in, welcome screen, 'Select account' list,
-    one- and two-step username/password forms, dialogs, stalls (restarts the app up to 3 times)."""
-    if not USER or not PASS:
-        return finish_login(False, "credentials missing", shot_name=shot_name)
-    adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
-    adb("shell", "input", "keyevent", "82")
-    launch(); time.sleep(6)
-
-    def new_flow():
-        return dict(typed_user=False, typed_pass=False, next_tapped=False, submitted=False, submit_t=0.0, button_tried=False, net=0)
-
-    S, attempt, t_start = new_flow(), 1, time.time()
-    last_progress, prev_sig, blank_since = time.time(), None, None
-    empty = stable = relaunches = dismissed = welcome_taps = picks = aa_tries = 0
-    uname = re.escape(USER.lstrip("@"))
-
-    def restart(reason):
-        nonlocal attempt, last_progress, blank_since, empty, stable, S
-        attempt += 1
-        shot(f"stuck_{attempt - 1}")
-        log(f"STALL ({reason}) - restart {attempt}/{MAX_ATTEMPTS}")
-        if attempt > MAX_ATTEMPTS:
-            return False
-        if keyboard_shown():
-            adb("shell", "input", "keyevent", "4")
-        adb("shell", "am", "force-stop", PKG)
-        time.sleep(2); launch(); time.sleep(8)
-        S, last_progress, blank_since, empty, stable = new_flow(), time.time(), None, 0, 0
-        return True
-
-    while time.time() - t_start < HARD_LIMIT_SECS:
-        root_ = dump()
-        nodes = list(root_.iter("node")) if root_ is not None else []
-        if not nodes:
-            empty += 1
-            log(f"UI dump returned nothing ({empty})")
-            if empty >= 5 and not restart("UI dump keeps failing"):
-                return finish_login(False, "timeout", "stuck: UI dump keeps failing", shot_name)
-            time.sleep(2)
-            continue
-        empty = 0
-
-        sig = hashlib.md5("|".join(" ".join(n.get(k) or "" for k in F3) for n in nodes).encode()).hexdigest()
-        if sig != prev_sig:
-            prev_sig, last_progress = sig, time.time()
-            log(f"screen changed: {len(nodes)} nodes, packages={sorted({n.get('package') for n in nodes if n.get('package')})}")
-        elif time.time() - last_progress > NO_PROGRESS_SECS:
-            if not restart(f"screen unchanged for {NO_PROGRESS_SECS}s"):
-                return finish_login(False, "timeout", f"stuck: screen unchanged for {NO_PROGRESS_SECS}s", shot_name)
-            continue
-
-        if PKG not in {n.get("package") for n in nodes}:        # a system dialog / launcher is on top
-            btn = best(find(nodes, r"permission_allow_button|^Allow$|^While using the app$|^Wait$|aerr_wait"))
-            if btn is not None:
-                tap(btn); time.sleep(2); continue
-            relaunches += 1
-            if relaunches > 6:
-                return finish_login(False, "app crashed", "Bluesky keeps leaving the foreground", shot_name)
-            log("Bluesky not in foreground, relaunching")
-            launch(); time.sleep(6)
-            continue
-
-        if sum(1 for n in nodes if n.get("package") == PKG) <= 2:      # white screen
-            blank_since = blank_since or time.time()
-            if time.time() - blank_since > BLANK_SECS:
-                if not restart(f"blank screen for {BLANK_SECS}s"):
-                    return finish_login(False, "timeout", "stuck: blank screen", shot_name)
-                continue
-        else:
-            blank_since = None
-
-        if is_logged_in(nodes):
-            stable += 1
-            if stable >= 2:
-                return finish_login(True, "ok", "fresh login" if S["typed_pass"] else "already logged in (session restored)", shot_name)
-            time.sleep(2)
-            continue
-        stable = 0
-
-        if find(nodes, TWOFA, FT):
-            return finish_login(False, "2FA required", "Bluesky asked for an email confirmation code", shot_name)
-        if find(nodes, ERR_SUSPENDED, FT):
-            return finish_login(False, "account suspended", "Bluesky reports the account as suspended / taken down", shot_name)
-        if find(nodes, ERR_RATE, FT):
-            return finish_login(False, "rate limited", "Bluesky is rate limiting logins", shot_name)
-        if S["submitted"] and find(nodes, ERR_PASSWORD, FT):
-            return finish_login(False, "wrong password", "Bluesky says the username or password is invalid", shot_name)
-        if S["submitted"] and find(nodes, ERR_NET, FT):
-            S["net"] += 1
-            if S["net"] >= 3:
-                return finish_login(False, "network error", "Bluesky could not reach its server", shot_name)
-            log("network error on screen, submitting again")
-            time.sleep(6)
-            adb("shell", "input", "keyevent", "66")
-            continue
-
-        if find(nodes, r"Age Assurance|verify your age", FT):
-            aa_tries += 1
-            last_progress = time.time()                 # the wall is a static screen, not a stall
-            shot(f"age_assurance_{aa_tries}")
-            if aa_tries > 6:
-                return finish_login(False, "age assurance", "Bluesky age-verification wall could not be passed", shot_name)
-            gps = best(find(nodes, r"update your approximate location", FT))
-            share = best(find(nodes, r"Share age range", FT))
-            if aa_tries <= 3 and gps is not None:
-                x1, y1, x2, y2 = map(int, re.findall(r"\d+", gps.get("bounds") or "0 0 0 0"))
-                log("Age Assurance wall: tapping the 'update location via GPS' link")
-                tap_xy(x1 + (x2 - x1) * 0.2, y2 - max(20, (y2 - y1) // 8))   # the link is the last line of the paragraph
-            elif share is not None:
-                log("Age Assurance wall: tapping 'Share age range'")
-                tap(share)
-            time.sleep(8)
-            continue
-
-        fields = [n for n in nodes if is_edit(n)]
-        if stop_if_signed_out and (fields or find(nodes, r"^Sign in$|^Log in$|^Welcome to Bluesky$|^Welcome$", FT)):
-            return finish_login(False, "login again",
-                                "restored Mega session is signed out; manual login is required. Skipping this account without attempting a fresh login.",
-                                shot_name)
-        if fields:
-            pw = [n for n in fields if n.get("password") == "true"]
-            plain = [n for n in fields if n.get("password") != "true"]
-            if plain and not S["typed_user"]:
-                enter_text(plain[0], USER, verify=True)
-                S["typed_user"] = True
-                log("typed username")
-                continue
-            if pw and not S["typed_pass"]:
-                enter_text(pw[0], PASS, verify=False)
-                S["typed_pass"] = True
-                log("typed password")
-                continue
-            if S["typed_user"] and not pw and not S["next_tapped"]:
-                if not tap_next():
-                    adb("shell", "input", "keyevent", "66")
-                S["next_tapped"] = True
-                log("moved past the username step")
-                time.sleep(2)
-                continue
-            if S["typed_pass"] and not S["submitted"]:
-                adb("shell", "input", "keyevent", "66")
-                S["submitted"], S["submit_t"] = True, time.time()
-                log("submitted credentials with Enter")
-                time.sleep(5)
-                continue
-            if S["submitted"] and not S["button_tried"] and time.time() - S["submit_t"] > 20:
-                S["button_tried"] = True
-                log("still on the form 20s after Enter, tapping the Next button")
-                tap_next()
-            time.sleep(3)
-            continue
-
-        # no text fields: 'Select account' list, welcome screen or a dialog
-        acct = find(nodes, r"chooseAccountBtn-" + uname, ("resource-id",)) or find(nodes, r"^Sign in as " + uname, ("content-desc",))
-        other = find(nodes, r"chooseAddAccountBtn", ("resource-id",))
-        if (acct or other) and picks < 4 and not S["submitted"]:
-            picks += 1
-            log("'Select account' screen:", "tapping the saved account" if acct else "tapping 'Other account'")
-            tap(best(acct or other)); time.sleep(4)
-            continue
-        sign = best(find(nodes, r"^Sign in$|signInButton"))
-        if sign is not None and welcome_taps < 6 and not S["submitted"]:
-            welcome_taps += 1
-            tap(sign); log("tapped Sign in"); time.sleep(3)
-            continue
-        btn = best(find(nodes, DISMISS, FT))
-        if btn is not None and dismissed < 12:
-            dismissed += 1
-            tap(btn); log("dismissed a dialog"); time.sleep(2)
-            continue
-        time.sleep(3)
-    return finish_login(False, "timeout", "hard time limit reached", shot_name)
-
-
-# ============================================================ posting
-LIMIT, MAX_BYTES, IMG_MAX, MAX_CONSECUTIVE_FAILS = 300, 95 * 1024 * 1024, 950 * 1000, 3
-PHONE = {"video": "/sdcard/Movies/post.mp4", "image": "/sdcard/Pictures/post.jpg"}
-
-
-def ascii_clean(s):
-    """Normalize source/CTA text and strip literal escaped newline markers."""
-    s = html.unescape(s or "")
-    # Remove backslash+n sequences supplied literally by sheets/AI; then flatten real breaks.
-    s = s.replace(r"\r", " ").replace(r"\n", " ").replace(r"\N", " ")
-    s = s.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-    s = re.sub(r"\s+", " ", s)
-    return s.strip()
-
-def graphemes(s):
-    """Approximate Unicode grapheme clusters for Bluesky's visible-character limit."""
-    import unicodedata
-    count, join_next = 0, False
-    for ch in s:
-        if ch == "\u200d":
-            join_next = True
-            continue
-        if ch in ("\ufe0f", "\ufe0e") or unicodedata.combining(ch):
-            continue
-        if join_next:
-            join_next = False
-            continue
-        count += 1
-    return count
-
-
-def trim_graphemes(s, max_count):
-    import unicodedata
-    if max_count <= 0:
-        return ""
-    out, count, join_next = [], 0, False
-    for ch in s:
-        out.append(ch)
-        if ch == "\u200d":
-            join_next = True
-            continue
-        if ch in ("\ufe0f", "\ufe0e") or unicodedata.combining(ch):
-            continue
-        if join_next:
-            join_next = False
-            continue
-        count += 1
-        if count >= max_count:
-            break
-    return "".join(out).rstrip()
-
-
-def norm_tags(raw):
-    """Normalize hashtags as complete tokens; never cut a tag."""
-    out = []
-    for t in re.split(r"[，,\s]+", ascii_clean(raw)):
-        t = "#" + re.sub(r"[^\w]", "", t.lstrip("#"), flags=re.UNICODE)
-        if len(t) > 1 and not t[1:].isdigit() and t.lower() not in [x.lower() for x in out]:
-            out.append(t)
+def set_status(row, status):
+    ws, _, col = _plan()
+    retry(ws.update_cell, row, col["status"], status)
+
+
+def counts():
+    _, vals, col = _plan()
+    out = {"image": 0, "video": 0}
+    for i in range(1, len(vals)):
+        k = kind_of(_cell(vals, i, col["file_name"]))
+        if k and is_open(_cell(vals, i, col["status"])):
+            out[k] += 1
     return out
 
 
-def trim_words(s, max_count):
-    """Trim only after a complete word; never leave a partial final word."""
-    if graphemes(s) <= max_count:
-        return s
-    if max_count <= 0:
-        return ""
-    prefix = trim_graphemes(s, max_count)
-    cut = max(prefix.rfind(" "), prefix.rfind("\n"), prefix.rfind("\t"))
-    return prefix[:cut].rstrip(" ,;:-") if cut > 0 else ""
-
-
-def build_caption(text, tags_raw, link_url="", cta="", hashtag_percent=100,
-                  cta_max_chars=65, hashtag_max_chars=300, total_limit=300):
-    """Build a readable post first; keep CTA and the complete link, add only useful tags.
-
-    Priority: meaningful source caption > CTA > complete link > hashtags.
-    Keep the caption + CTA + link intact whenever possible; hashtags are the
-    first component reduced when the Bluesky 300-grapheme cap is approached.
-    """
-    body, call = ascii_clean(text), ascii_clean(cta)
-    full_link = (link_url or "").strip()
-    display_link = re.sub(r"^https?://", "", full_link, flags=re.I)
-
-    marker = r"(?i)\\[(?:your\\s+)?link\\]|\\{(?:your\\s+)?link\\}"
-    body = re.sub(marker, lambda _: display_link, body) if display_link else re.sub(marker, "", body)
-    call = re.sub(marker, lambda _: display_link, call) if display_link else re.sub(marker, "", call)
-    if display_link:
-        body = body.replace(full_link, "").replace(display_link, "").strip()
-        call = call.replace(full_link, "").replace(display_link, "").strip()
-
-    total_limit = max(1, min(300, int(total_limit or 300)))
-    cta_max_chars = max(0, min(300, int(cta_max_chars or 65)))
-    if graphemes(call) > cta_max_chars:
-        call = trim_words(call, cta_max_chars) or trim_graphemes(call, cta_max_chars)
-
-    # A link post should have an actionable CTA even if the source description
-    # contains no CTA line. Keep it short so the description gets priority.
-    if display_link and not call:
-        call = "Want to see more? Check it out:"
-
-    # Extract and deduplicate tags before calculating the caption budget.
-    tags = norm_tags(tags_raw)[:15]
-    pct = max(0, min(100, int(hashtag_percent)))
-    if not tags or random.random() >= pct / 100.0:
-        tags = []
-
-    def render(desc, selected_tags):
-        # Fixed layout: caption, blank line, hashtags, blank line, CTA then link.
-        tag_block = " ".join(selected_tags)
-        cta_link = "\n".join(part for part in (call.strip(), display_link) if part)
-        sections = [part for part in (desc.strip(), tag_block, cta_link) if part]
-        return "\n\n".join(sections)
-
-    def fits(value):
-        return graphemes(value) <= total_limit and len(value.encode("utf-8")) <= 3000
-
-    # First keep the complete meaning, CTA and link. Reduce tags one-by-one
-    # (up to 15, ideally 7–15) before ever shortening the actual caption.
-    caption = render(body, tags)
-    removed_tags = 0
-    while tags and not fits(caption):
-        tags.pop()
-        removed_tags += 1
-        caption = render(body, tags)
-    if removed_tags:
-        log(f"caption budget: dropped {removed_tags} hashtags first; retained {len(tags)}")
-
-    # If the caption/CTA/link alone is too long, shorten the description at
-    # whole-word boundaries while preserving CTA and URL. Never trim the URL.
-    while body and not fits(caption):
-        shorter = trim_words(body, max(0, graphemes(body) - 8))
-        if not shorter or shorter == body:
-            body = ""
-        else:
-            body = shorter
-        caption = render(body, tags)
-
-    # Keep tags only if there's room after all required text. Add back a few
-    # relevant complete tags in source order, never an enormous hashtag wall.
-    if fits(caption) and len(tags) < 7:
-        all_tags = norm_tags(tags_raw)[:15]
-        for tag in all_tags:
-            if tag in tags:
-                continue
-            candidate_tags = tags + [tag]
-            candidate = render(body, candidate_tags)
-            if fits(candidate):
-                tags = candidate_tags
-                caption = candidate
-            if len(tags) >= 15:
-                break
-
-    if not fits(caption):
-        raise ValueError(f"Caption plus CTA and full link exceed Bluesky {total_limit}-grapheme limit; URL was not truncated.")
-    log(f"caption final: body={graphemes(body)}, CTA={graphemes(call)}, link={graphemes(display_link)}, tags={len(tags)}, total={graphemes(caption)}/{total_limit} graphemes, {len(caption.encode('utf-8'))} bytes")
-    log("caption preview:", repr(caption))
-    os.makedirs("screenshots", exist_ok=True)
-    with open("screenshots/caption_preview.txt", "w", encoding="utf-8") as f:
-        f.write(caption)
-    return caption
-
-def ffmpeg(args, timeout):
-    return subprocess.run(["ffmpeg", "-y", *args], capture_output=True, timeout=timeout)
-
-
-def prep_video(src):
-    out = "media/post.mp4"
-    if src.lower().endswith(".mp4") and os.path.getsize(src) <= MAX_BYTES:
-        os.replace(src, out)
-        return out
-    ffmpeg(["-i", src, "-vf", "scale=-2:720", "-c:v", "libx264", "-crf", "30", "-c:a", "aac", "-b:a", "96k",
-            "-movflags", "+faststart", out], 900)
-    if os.path.exists(out) and os.path.getsize(out) < MAX_BYTES:
-        return out
-    raise RuntimeError("video could not be converted to an mp4 under 100 MB")
-
-
-def prep_image(src):
-    out = "media/post.jpg"
-    for q in (3, 6, 10, 15, 22):
-        ffmpeg(["-i", src, "-vf", "scale='min(2048,iw)':-2", "-frames:v", "1", "-q:v", str(q), out], 120)
-        if os.path.exists(out) and os.path.getsize(out) <= IMG_MAX:
-            return out
-    raise RuntimeError("image still larger than ~1 MB after compression")
-
-
-def push_media(path, kind):
-    adb("shell", "rm", "-rf", "/sdcard/Movies/*", "/sdcard/Pictures/*", "/sdcard/DCIM/*", "/sdcard/Download/*.mp4")
-    dst = PHONE[kind]
-    adb("shell", "mkdir", "-p", posixpath.dirname(dst))
-    adb("push", path, dst, timeout=300)
-    adb("shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", f"file://{dst}")
-    time.sleep(4)
-
-
-def cleanup_media():
+def post_download(item):
     for old in glob.glob("media/*"):
-        try:
-            os.remove(old)
-        except OSError:
-            pass
-    for dst in PHONE.values():
-        adb("shell", "rm", "-f", dst)
-        adb("shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", f"file://{dst}")
+        os.remove(old)
+    name = item["file_name"].strip().strip("/")
+    media_remote = choose_media_remote(item)
+    src = item.get("mega_path") or mega_find(f"{POST_DIR}/{name}", root=POST_DIR, remote_name=media_remote)
+    return mega_get(src, os.path.join("media", "src_" + posixpath.basename(name)), media_remote)
 
 
-def composer_nodes(r):
-    """Only nodes INSIDE the composer; the feed stays in the tree behind it."""
-    if r is None:
-        return []
-    comp = next((n for n in r.iter("node") if "composePostView" in (n.get("resource-id") or "")), None)
-    return [n for n in comp.iter("node") if n is not comp] if comp is not None else []
+def post_move_done(item):
+    name = item["file_name"].strip().strip("/")
+    src = item.get("mega_path") or f"{POST_DIR}/{name}"
+    r = rclone("moveto", rp(src, item.get("mega_remote")), rp(f"{DONE_DIR}/{name}", item.get("mega_remote")), timeout=300)
+    log(f"moved on Mega: {src} -> {DONE_DIR}/{name}" if r.returncode == 0
+        else "WARNING: could not move the file on Mega (status is already 'posted'): " + tail(r, 200))
 
 
-def comp_find(r, pat, fields=F3, skip_edit=True):
-    return [n for n in find(composer_nodes(r), pat, fields) if not (skip_edit and "EditText" in (n.get("class") or ""))]
+def cmd_plan(_):
+    print(load_settings())
+    print(counts())
 
 
-def pick_file_in_picker(idx, fname):
-    hits = wait_for(rf"^{re.escape(fname)}$|icon_thumbnail|documentsui:id/item_root", 25, fields=("text", "resource-id"))
-    if not hits:
-        list_buttons(snap(f"fail_{idx}_picker"))
-        raise RuntimeError(f"file picker shows no {fname}")
-    snap(f"step_{idx}_3_picker")
-    chosen = next((n for n in hits if (n.get("text") or "").lower() == fname.lower()), None)
-    if chosen is None:
-        chosen = next((n for n in hits if "item_root" in (n.get("resource-id") or "")), hits[0])
-    log("picking file:", chosen.get("text") or chosen.get("resource-id"))
-    tap(chosen)
-    for _ in range(3):
-        time.sleep(3)
-        r = dump()
-        if not find(r, r"documentsui|providers\.media|photopicker", fields=("resource-id", "package")):
-            return
-        confirm = find(r, r"^(open|select|done|add)$|action_menu_select|button_add")
-        if confirm:
-            log("confirming selection:", confirm[0].get("text") or confirm[0].get("resource-id"))
-            tap(confirm[0])
+# ============================================================ profile (AT Protocol, no UI)
+UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
+MAX_BLOB = 950_000
+
+
+def http(method, url, body=None, headers=None, raw=False):
+    h = {"User-Agent": UA, **(headers or {})}
+    data = None
+    if body is not None:
+        if isinstance(body, (bytes, bytearray)):
+            data = bytes(body)
         else:
-            x, y = center(chosen)
-            adb("shell", "input", "swipe", str(x), str(y), str(x), str(y), "800")
-    list_buttons(snap(f"fail_{idx}_picker_stuck"))
-    raise RuntimeError(f"file picker did not close after selecting {fname}")
-
-
-def media_attached(r, kind):
-    mb = comp_find(r, r"openMediaBtn", fields=("resource-id",))
-    if kind == "video":
-        vid = comp_find(r, r"remove.{0,15}(video|media)|^video\b|video preview|play video|\.mp4")
-        return bool((mb and mb[0].get("enabled") == "false") or vid)
-    return bool(comp_find(r, r"remove.{0,20}(image|photo|media)|\balt\b|alt text|image preview|selected image|post\.jpg"))
-
-
-def post_one(item, idx):
-    kind = item["kind"]
-    log(f"[{idx}] loading posting settings")
-    cfg = ops.load_settings()
-    log(f"[{idx}] settings loaded; building caption")
-    link_url = item.get("link_url", "").strip()
-    add_link = bool(link_url) and random.random() < cfg["LINK_PERCENTAGE"] / 100.0
-    caption = build_caption(item["caption"], item.get("hashtags", ""), link_url if add_link else "", item.get("cta", ""), cfg["HASHTAG_POST_PERCENTAGE"], 65, 300, 300)
-    log("Credentials/profile link included" if add_link else "Credentials/profile link omitted", f"(LINK_PERCENTAGE={cfg['LINK_PERCENTAGE']}%)")
-    log("caption source:", item.get("caption_source", "PostPlan fallback"))
-    log("hashtags source:", item.get("hashtags_source", "Settings selection"), "| tags:", item.get("hashtags", ""))
-    log("caption:", repr(caption[:350]))
-    log(f"[{idx}] locating and downloading media from Mega: {item['file_name']}")
-    src = ops.post_download(item)
-    log(f"[{idx}] media downloaded ({os.path.getsize(src)} bytes); preparing {kind}")
-    prepared = prep_video(src) if kind == "video" else prep_image(src)
-    log(f"[{idx}] media prepared ({os.path.getsize(prepared)} bytes); pushing to emulator")
-    push_media(prepared, kind)
-    log(f"[{idx}] media pushed; opening Bluesky composer")
-    fname = posixpath.basename(PHONE[kind])
-    adb("shell", "am", "force-stop", PKG)
-    launch(); time.sleep(6)
-    # Activate Unicode IME before entering the composer; switching keyboards after
-    # tapping the text field can blur it and cause only a tiny prefix to be inserted.
-    ensure_unicode_ime()
-
-    fab = wait_for(r"composeFAB|^New post$|^Compose new post$", 45, fields=("content-desc", "resource-id"))
-    if not fab:
-        snap(f"fail_{idx}_home")
-        raise RuntimeError("home screen / New post button not found")
-    tap(fab[0]); time.sleep(3)
-    box = wait_for(r"composerTextInput", 20, fields=("resource-id",))
-    if not box:
-        snap(f"fail_{idx}_composer")
-        raise RuntimeError("composer text box not found")
-    snap(f"step_{idx}_1_composer")
-    if caption:
-        tap(box[0]); time.sleep(1)
-        # Make sure the input remains focused and the software keyboard is open.
-        if not keyboard_shown():
-            adb("shell", "input", "tap", str(center(box[0])[0]), str(center(box[0])[1]))
-            time.sleep(1)
-        paste_text_unicode(caption)
-        time.sleep(3)
-        verify_composer_caption(caption, link_url if add_link else "")
-    media = wait_for(r"openMediaBtn|^Add media to post$", 15, fields=("resource-id", "content-desc"))
-    if not media:
-        list_buttons(snap(f"fail_{idx}_toolbar"))
-        raise RuntimeError("'Add media to post' button not found")
-    snap(f"step_{idx}_2_composer_typed")
-    tap(media[0]); time.sleep(3)
-    pick_file_in_picker(idx, fname)
-
-    end, attached = time.time() + 90, False          # media MUST be attached, or the post goes out as text only
-    while time.time() < end:
-        r = dump()
-        if composer_nodes(r) and media_attached(r, kind):
-            attached = True
-            break
-        time.sleep(2)
-    if not attached:
-        list_buttons(snap(f"fail_{idx}_not_attached"))
-        raise RuntimeError(f"{kind} did not attach to the composer")
-    log(f"{kind} attached")
-
-    end, post_btn = time.time() + 300, None
-    while time.time() < end:
-        r = dump()
-        pb = comp_find(r, r"composerPublishBtn", fields=("resource-id",))
-        if pb and pb[0].get("enabled") == "true" and not comp_find(r, r"processing|uploading|compressing"):
-            post_btn = pb[0]
-            break
-        time.sleep(3)
-    if post_btn is None:
-        list_buttons(snap(f"fail_{idx}_notready"))
-        raise RuntimeError("Post button never became ready (media still processing or rejected)")
-    snap(f"step_{idx}_4_before_post")
-    tap(post_btn)
-
-    err_pat = r"something went wrong|couldn't|could not|verify your email|failed to|upload failed|too large|too long|not allowed"
-    end = time.time() + 180
-    while time.time() < end:
-        time.sleep(4)
-        r = dump()
-        if not composer_nodes(r):
-            snap(f"step_{idx}_5_posted")
-            return
-        err = comp_find(r, err_pat)
-        if err:
-            snap(f"fail_{idx}_error")
-            raise RuntimeError("Bluesky error after Post: " + (err[0].get("text") or err[0].get("content-desc") or "")[:120])
-    snap(f"fail_{idx}_timeout")
-    raise RuntimeError("composer did not close after Post")
-
-
-def post_all():
-    os.makedirs("media", exist_ok=True)
-    for p in ("READ_MEDIA_VIDEO", "READ_MEDIA_IMAGES", "READ_EXTERNAL_STORAGE", "POST_NOTIFICATIONS"):
-        adb("shell", "pm", "grant", PKG, f"android.permission.{p}")
-    if not shutil.which("ffmpeg"):
-        return log("ffmpeg is not installed on this runner - skipping posting")
-    cfg = ops.load_settings()
-    img_pct, vid_pct = cfg["images_percent"], cfg["videos_percent"]
-    n = int(os.environ.get("MAX_VIDEOS") or 0) or cfg["posts_per_account"]
-    kinds = ops.plan_types(n, img_pct, vid_pct)
-    log(f"{USER}: images {img_pct}% / videos {vid_pct}%, {n} post(s) -> {kinds.count('image')} image(s), {kinds.count('video')} video(s)")
-    summary, fails = {"user": USER, "posted": 0, "failed": 0, "images": 0, "videos": 0}, 0
-    for i, kind in enumerate(kinds, 1):
-        item = ops.claim(kind)
-        if not item:                                  # this kind is used up -> try the other if its % > 0
-            other = "video" if kind == "image" else "image"
-            if (vid_pct if other == "video" else img_pct) > 0:
-                item = ops.claim(other)
-        if not item:
-            log("no open images/videos left in PostPlan")
-            break
-        log(f"[{i}/{len(kinds)}] claimed row {item['row']}: {item['file_name']} ({item['kind']})")
+            data = json.dumps(body).encode()
+            h.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            payload = r.read()
+            return payload if raw else json.loads(payload or b"{}")
+    except urllib.error.HTTPError as e:
         try:
-            post_one(item, i)
-            ops.set_status(item["row"], "posted")
-            summary["posted"] += 1
-            summary["images" if item["kind"] == "image" else "videos"] += 1
-            fails = 0
-            log("POSTED")
-            ops.post_move_done(item)
-        except Exception as e:
-            log("FAILED:", f"{type(e).__name__}: {e}")
-            try:
-                ops.set_status(item["row"], "not posted - retry")
-            except Exception as e2:
-                log("could not release claim / write retry status:", e2)
-            summary["failed"] += 1
-            fails += 1
-        finally:
-            cleanup_media()
-        if fails >= MAX_CONSECUTIVE_FAILS:
-            log(f"{fails} failures in a row - stopping this account")
-            break
-    ops.write_text(f"{OUT}/post_summary.json", json.dumps(summary))
-    log("summary", summary)
+            err = json.loads(e.read())
+        except Exception:
+            err = {}
+        raise RuntimeError(f"{err.get('error', 'HTTP')} {e.code}: {err.get('message', '')}".strip())
 
 
-# ============================================================ entry points
-def cmd_login():
-    install_app()
-    spoof_device()
-    set_geo()
-    if not login("logged_in"):
-        return 1
-    adb("shell", "am", "force-stop", PKG)
-    adb("shell", "sync")
-    time.sleep(5)
-    session_pack(ops.SESSION)
-    log("login run finished OK")
-    return 0
+def shrink(img):
+    mime = "image/jpeg" if img[:3] == b"\xff\xd8\xff" else "image/png" if img[:8] == b"\x89PNG\r\n\x1a\n" else None
+    if mime and len(img) <= MAX_BLOB:
+        return img, mime
+    try:
+        from PIL import Image
+    except ImportError:
+        raise RuntimeError("avatar is too big or not jpeg/png and Pillow is not installed")
+    im = Image.open(io.BytesIO(img)).convert("RGB")
+    side = min(im.size)
+    l, t = (im.width - side) // 2, (im.height - side) // 2
+    im = im.crop((l, t, l + side, t + side))
+    for size, q in ((1000, 90), (800, 85), (640, 80), (512, 75), (400, 70)):
+        out = io.BytesIO()
+        im.resize((min(size, side),) * 2).save(out, "JPEG", quality=q)
+        if out.tell() <= MAX_BLOB:
+            return out.getvalue(), "image/jpeg"
+    raise RuntimeError("could not shrink the avatar under 1 MB")
 
 
-def cmd_restore():
-    rows = ops.parse_rows(os.environ.get("BATCH_ROWS", ""))
-    if rows:
-        return run_batch(rows)
-    if not os.path.getsize(sess()):
-        raise RuntimeError(f"{sess()} is empty")
-    install_app()
-    spoof_device()
-    set_geo()
-    session_restore()
-    ok = login("restored_logged_in", stop_if_signed_out=True)
-    log("session check:", ops.read_text(f"{OUT}/login_reason.txt"))
-    if ok and os.environ.get("POST_VIDEOS", "true") == "true":
-        post_all()
-    if ok and os.environ.get("SAVE_SESSION", "true") == "true":
-        session_save_back()
-    adb("shell", "am", "force-stop", PKG)
-    return 0 if ok else 1
+def build_bio(bio, link):
+    link = link.strip()
+    if not link or link.lower() in bio.lower():
+        return bio[:256]
+    room = 256 - len(link) - 1
+    if room <= 0:
+        return link[:256]
+    return bio[:room].rstrip() + "\n" + link if bio else link
 
 
-def run_batch(rows):
-    """Run several sheet rows in one emulator on one GitHub runner (one IP).
-
-    Per account: load its own row -> wipe the previous account -> install -> apply its device
-    profile -> restore its session -> post -> save the session back. Each account keeps its own
-    result file, so one failing account does not hide the others.
-    """
-    budget = int(os.environ.get("BATCH_TIME_BUDGET", "2700"))   # seconds, below the job timeout
-    t0, results = time.time(), []
-    log(f"batch: {len(rows)} account(s) -> rows {rows}, {budget // 60} min budget")
-    for i, row in enumerate(rows, 1):
-        left = budget - (time.time() - t0)
-        if left < 300:
-            log(f"row {row}: only {int(left)}s left of the batch budget - skipping")
-            results.append({"row": row, "status": "skipped - batch time budget"})
-            ops.write_result_for(row, "", "skipped - batch time budget", os.environ.get("CHOICE", ""))
-            continue
-        log(f"\n{'=' * 66}\naccount {i}/{len(rows)}: sheet row {row}\n{'=' * 66}")
+def set_profile():
+    """Update only accounts whose Credentials profile_status is not already updated."""
+    ws, hdr, rows = accounts()
+    row = my_row(rows)
+    if not row:
+        return "skipped - account row not found in the sheet", ""
+    previous = norm_status(pick(row, "profile_status", "profile_setup_status"))
+    if previous in ("updated", "profilesaved"):
+        return "skipped - profile already updated in Credentials", "updated"
+    # Ensure the tracking column exists so the result can be persisted after this run.
+    if "profile_status" not in hdr:
+        ws.update_cell(1, len(hdr) + 1, "profile_status")
+        hdr.append("profile_status")
+    user, password = os.environ.get("BSKY_USER", ""), os.environ.get("BSKY_PASS") or row["password"]
+    name = pick(row, "display_name", "displayname", "name")
+    bio, avatar = pick(row, "bio"), pick(row, "avatar", "avatar_url", "avatar_file")
+    link, pronouns = pick(row, "bio_link", "biolink", "link"), os.environ.get("PRONOUNS", "she/her")
+    if not (name or bio or avatar or link or pronouns):
+        return "skipped - nothing to set", ""
+    try:
+        s = http("POST", "https://bsky.social/xrpc/com.atproto.server.createSession", {"identifier": user, "password": password})
+    except RuntimeError as e:
+        return f"failed - api login: {e}", ""
+    did, pds = s["did"], "https://bsky.social"
+    for svc in (s.get("didDoc") or {}).get("service", []):
+        if svc.get("id", "").endswith("#atproto_pds"):
+            pds = svc["serviceEndpoint"].rstrip("/")
+    auth = {"Authorization": "Bearer " + s["accessJwt"]}
+    record, swap = {"$type": "app.bsky.actor.profile"}, None
+    try:
+        q = urllib.parse.urlencode({"repo": did, "collection": "app.bsky.actor.profile", "rkey": "self"})
+        cur = http("GET", f"{pds}/xrpc/com.atproto.repo.getRecord?{q}", headers=auth)
+        record, swap = cur["value"], cur.get("cid")
+        record.setdefault("$type", "app.bsky.actor.profile")
+    except RuntimeError as e:
+        log(f"no existing profile record ({e}); creating one")
+    avatar_failed = False
+    if avatar:
         try:
-            ops.load_row(row, restore=True)
-        except SystemExit as e:
-            log(f"row {row}: {e}")
-            results.append({"row": row, "status": "failed - no device/session in sheet"})
-            ops.write_result_for(row, "", "failed - no device/session in sheet", "")
-            continue
+            if avatar.lower().startswith(("http://", "https://")):
+                img = http("GET", avatar, raw=True)
+            else:
+                setup_rclone()
+                with tempfile.TemporaryDirectory() as td:
+                    avatar_remote = os.environ.get("MEGA_AVATAR_REMOTE", media_remotes()[0])
+                    path = mega_get(mega_find(avatar, os.environ.get("MEGA_AVATAR_DIR", ""), avatar_remote), os.path.join(td, "avatar"), avatar_remote)
+                    img = open(path, "rb").read()
+            img, mime = shrink(img)
+            up = http("POST", f"{pds}/xrpc/com.atproto.repo.uploadBlob", img, headers={**auth, "Content-Type": mime})
+            record["avatar"] = up["blob"]
+            log(f"avatar uploaded ({len(img)} bytes)")
         except Exception as e:
-            log(f"row {row}: could not load the sheet row: {type(e).__name__}: {e}")
-            results.append({"row": row, "status": "failed - sheet read"})
-            ops.write_result_for(row, "", "failed - sheet read", "")
-            continue
-        refresh_account()
-        ops.env_set("SESSION_FILE", f"session/bluesky-session-{row}.tar.zst")
-        ops.env_set("BACKUP_NAME", ops.backup_name())
-        if i > 1:
-            reset_app()
-        shutil.rmtree("media", ignore_errors=True)
-        for stale in ("login_status.txt", "login_reason.txt", "post_summary.json"):
-            try:
-                os.remove(f"{OUT}/{stale}")
-            except OSError:
-                pass
-        status = "failed - emulator error"
+            log(f"avatar FAILED: {e}")
+            avatar_failed = True
+    if name:
+        record["displayName"] = name[:64]
+    if bio or link:
+        record["description"] = build_bio(bio, link)
+    if pronouns:
+        record["pronouns"] = pronouns[:20]
+    body = {"repo": did, "collection": "app.bsky.actor.profile", "rkey": "self", "record": record}
+    if swap:
+        body["swapRecord"] = swap
+    try:
+        http("POST", f"{pds}/xrpc/com.atproto.repo.putRecord", body, headers=auth)
+    except RuntimeError as e:
+        return f"failed - save profile: {e}", ""
+    return ("profile saved - avatar failed", "") if avatar_failed else ("profile saved", "updated")
+
+
+# ============================================================ finish / apply
+def upload_backup():
+    """Upload session/bluesky-session.tar.zst to Mega and verify the size. Returns None on success or a status."""
+    if not (os.path.exists(SESSION) and os.path.getsize(SESSION)):
+        return "failed - backup pack"
+    setup_rclone()
+    name, local = backup_name(), os.path.getsize(SESSION)
+    backup_remote = os.environ.get("MEGA_BACKUP_REMOTE", "mega1")
+    log(f"== Mega backup storage ({backup_remote}) ==\n{rclone('about', rp('', backup_remote), timeout=120).stdout}")
+    dest, last = f"{BACKUP_DIR}/{name}", ""
+    for attempt in (1, 2, 3):
+        log(f"upload attempt {attempt}: {local} bytes -> {dest}")
+        _, last = mega_put(SESSION, dest, remote_name=backup_remote)
+        listing = rclone("lsf", "--format", "sp", rp(BACKUP_DIR, backup_remote), timeout=120).stdout.splitlines()
+        remote_size = next((l.split(";", 1)[0] for l in listing if l.split(";", 1)[-1] == name), "")
+        log(f"size on Mega: {remote_size or '<not found>'}")
+        if remote_size == str(local):
+            return None
+        time.sleep(attempt * 20)
+    write_text(f"{SHOTS}/upload_log.txt", last)
+    return "failed - mega storage full" if re.search(r"quota|storage|full|-17", last, re.I) else "failed - backup upload"
+
+
+def write_result(status, profile_status=""):
+    row, user = int(os.environ["BSKY_ROW"]), os.environ["BSKY_USER"]
+    write_text(f"results/result-{row}.json", json.dumps(
+        {"row": row, "username": user, "status": status, "device": os.environ.get("CHOICE", ""),
+         "profile_status": profile_status}))
+    log(f"row {row}: result '{status}' recorded")
+
+
+def cmd_finish(a):
+    status = read_text(f"{SHOTS}/login_status.txt")
+    print(f"login status: {status or '<none>'} | reason: {read_text(SHOTS + '/login_reason.txt', '<none>')}")
+    if a.mode == "restore":
+        if os.environ.get("BACKUP_EXISTS") == "false":
+            return write_result("failed")
+        if not status:
+            return log("emulator/infrastructure problem - leaving this row unchanged")
+        return write_result(status)
+    final = status or "failed - emulator error"
+    profile_mark = ""
+    if status == "logged in":
         try:
-            if not os.path.exists(sess()) or not os.path.getsize(sess()):
-                raise RuntimeError("session archive for this row is missing")
-            install_app()
-            spoof_if_needed()
-            set_geo()
-            session_restore()
-            ok = login("restored_logged_in", stop_if_signed_out=True)
-            log("session check:", ops.read_text(f"{OUT}/login_reason.txt"))
-            if ok and os.environ.get("POST_VIDEOS", "true") == "true":
-                post_all()
-            if ok and os.environ.get("SAVE_SESSION", "true") == "true":
-                session_save_back()
-            adb("shell", "am", "force-stop", PKG)
-            status = ops.read_text(f"{OUT}/login_status.txt") or ("logged in" if ok else "failed - login")
+            p, profile_mark = set_profile()
         except Exception as e:
-            log(f"row {row} ABORT: {type(e).__name__}: {e}")
-            try:
-                snap(f"fail_row{row}")
-            except Exception:
-                pass
-            status = f"failed - {type(e).__name__}"
-        ops.write_result_for(row, USER, status, os.environ.get("CHOICE", ""))
-        results.append({"row": row, "status": status})
-        log(f"account {i}/{len(rows)} (row {row}) finished: {status}")
-    ops.write_text(f"{OUT}/batch_summary.json", json.dumps(results))
-    log("batch summary:", results)
-    return 0 if results and all(r["status"] == "logged in" for r in results) else 1
+            p = f"failed - {type(e).__name__}: {e}"
+        write_text(f"{SHOTS}/profile_status.txt", p)
+        log("profile: " + p)
+        final = upload_backup() or final
+    log("final status for row: " + final)
+    write_result(final, profile_mark)
+
+
+def cmd_apply(a):
+    import gspread
+    files = sorted(glob.glob(os.path.join(a.dir, "**", "result-*.json"), recursive=True))
+    if not files:
+        return log("no result files - nothing to write")
+    ws, hdr, rows = accounts()
+    if "profile_status" not in hdr:
+        ws.update_cell(1, len(hdr) + 1, "profile_status")
+        hdr.append("profile_status")
+        for account in rows:
+            account.setdefault("profile_status", "")
+        log("added profile_status tracking column to Credentials")
+    by_row, cells = {r["_row"]: r for r in rows}, []
+    for p in files:
+        res = json.load(open(p, encoding="utf-8"))
+        r = by_row.get(res["row"])
+        if not r or r["username"] != res["username"]:
+            log(f"skip {p}: row {res['row']} no longer matches the sheet")
+            continue
+        for k in ("status", "device", "profile_status"):
+            v = (res.get(k) or "").strip()
+            if v and v != r[k]:
+                cells.append({"range": gspread.utils.rowcol_to_a1(res["row"], hdr.index(k) + 1), "values": [[v]]})
+        log(f"row {res['row']}: status={res['status']}")
+    if cells:
+        retry(ws.batch_update, cells)
+    log(f"{len(cells)} cell(s) written to the Credentials tab")
+
+
+def cmd_patch_avd(_):
+    cfg = os.path.expanduser("~/.android/avd/test.avd/config.ini")
+    if not os.path.exists(cfg):
+        return log(f"AVD config not found: {cfg}")
+    e = os.environ
+    want = {"hw.device.manufacturer": e["DEVICE_MANUF"], "hw.device.name": e["DEVICE_MARKET"],
+            "hw.lcd.width": e["SCREEN_W"], "hw.lcd.height": e["SCREEN_H"], "hw.lcd.density": e["SCREEN_DPI"]}
+    lines = [l for l in read_text(cfg).splitlines() if l.split("=", 1)[0] not in want]
+    write_text(cfg, "\n".join(lines + [f"{k}={v}" for k, v in want.items()]) + "\n")
+    log("patched AVD config: " + ", ".join(f"{k}={v}" for k, v in want.items()))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="cmd", required=True)
+    x = s.add_parser("pending"); x.set_defaults(f=cmd_pending)
+    x.add_argument("--mode", default="pending", choices=["pending", "loggedin"])
+    x.add_argument("--limit", type=lambda v: int(v) if str(v).strip().isdigit() else 0, default=0)
+    x.add_argument("--include-blocked", action="store_true")
+    x = s.add_parser("groups"); x.set_defaults(f=cmd_groups)
+    x.add_argument("--mode", default="pending", choices=["pending", "loggedin"])
+    x.add_argument("--limit", type=lambda v: int(v) if str(v).strip().isdigit() else 0, default=0)
+    x.add_argument("--group-size", type=int, default=3)
+    x.add_argument("--include-blocked", action="store_true")
+    x = s.add_parser("row"); x.set_defaults(f=cmd_row)
+    x.add_argument("row", type=int); x.add_argument("--device", default="random"); x.add_argument("--restore", action="store_true")
+    x = s.add_parser("row-env"); x.set_defaults(f=cmd_row_env)
+    x.add_argument("row", type=int); x.add_argument("--device", default="random")
+    x.add_argument("--restore", action="store_true"); x.add_argument("--out", required=True)
+    x = s.add_parser("fetch"); x.set_defaults(f=cmd_fetch); x.add_argument("--session", action="store_true")
+    s.add_parser("plan").set_defaults(f=cmd_plan)
+    s.add_parser("patch-avd").set_defaults(f=cmd_patch_avd)
+    x = s.add_parser("finish"); x.set_defaults(f=cmd_finish); x.add_argument("mode", choices=["login", "restore"])
+    x = s.add_parser("apply"); x.set_defaults(f=cmd_apply); x.add_argument("dir", nargs="?", default="results")
+    a = p.parse_args()
+    a.f(a)
 
 
 if __name__ == "__main__":
-    fn = {"login": cmd_login, "restore": cmd_restore}.get(sys.argv[1] if len(sys.argv) > 1 else "")
-    if not fn:
-        sys.exit(__doc__)
-    try:
-        sys.exit(fn())
-    except Exception as e:                       # message only: a traceback could echo command lines
-        log(f"ABORT: {type(e).__name__}: {e}")
-        sys.exit(1)
+    main()
