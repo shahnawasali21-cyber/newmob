@@ -3,6 +3,10 @@ name: Bluesky - Restore sessions and post from Mega
 on:
   workflow_dispatch:
     inputs:
+      accounts_per_job:
+        description: "Accounts (sheet rows) restored+posted sequentially per GitHub job / runner / IP"
+        default: "3"
+        type: string
       limit:
         description: "Max accounts to restore this run (0 = all rows marked logged in)"
         default: "0"
@@ -42,36 +46,49 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       rows: ${{ steps.p.outputs.rows }}
+      groups: ${{ steps.p.outputs.groups }}
     steps:
       - uses: actions/checkout@v4
-      - name: List sheet rows marked logged in
+      - name: List sheet rows marked logged in and split them into jobs
         id: p
         env:
           LIMIT: ${{ inputs.limit }}
+          GROUP_SIZE: ${{ inputs.accounts_per_job }}
         run: |
           pip install -q gspread google-auth
-          python3 ops.py pending --mode loggedin --limit "${LIMIT:-0}"
+          python3 ops.py pending --mode loggedin --limit "${LIMIT:-0}" --group-size "${GROUP_SIZE:-1}"
 
+  # One job = one GitHub runner = one IP = one emulator. Inside that job the accounts run one after
+  # another: wipe -> install -> apply that row's device profile -> restore -> post -> save session.
   restore:
     needs: prepare
     if: needs.prepare.outputs.rows != '[]'
-    name: Restore + post sheet row ${{ matrix.row }}
+    name: Restore + post rows ${{ matrix.group }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       max-parallel: 2
-      matrix:
-        row: ${{ fromJSON(needs.prepare.outputs.rows) }}
+      matrix: ${{ fromJSON(needs.prepare.outputs.groups) }}
     env:
-      ROW: ${{ matrix.row }}
+      ROWS: ${{ matrix.group }}
       RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
-      RUN_TOKEN: ${{ github.run_id }}-${{ matrix.row }}
+      RUN_TOKEN: ${{ github.run_id }}-${{ matrix.slug }}
       POST_VIDEOS: ${{ inputs.post_videos }}
       MAX_VIDEOS: ${{ inputs.max_videos }}
       RETRY_FAILED: ${{ inputs.retry_failed }}
+      BATCH_TIME_BUDGET: "3300"
     steps:
       - uses: actions/checkout@v4
+
+      # Loads the first row of the batch so the AVD is created with that account's screen profile and
+      # its password is masked. The emulator script loads each row again as it reaches it.
+      - name: Load the first account row of this batch
+        id: row
+        continue-on-error: true
+        run: |
+          pip install -q gspread google-auth
+          python3 ops.py row "${ROWS%%,*}" --restore
 
       - name: Download Unicode-safe Android input keyboard
         run: |
@@ -79,23 +96,19 @@ jobs:
           test -s ADBKeyboard.apk
           echo "ADBKeyboard APK downloaded ($(stat -c%s ADBKeyboard.apk) bytes)"
 
-      - name: Load account row
-        id: row
-        run: |
-          pip install -q gspread google-auth
-          python3 ops.py row "$ROW" --restore
-
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: Install rclone + download this account's session and the Bluesky APK
+      # Downloads every account's session archive up front, each into its own file keyed by sheet row,
+      # plus the shared Bluesky APK. Rows without a backup are recorded as failed right here.
+      - name: Install rclone + download this job's sessions and the Bluesky APK
         id: fetch
         run: |
           curl -fsSL https://rclone.org/install.sh | sudo bash > /dev/null
-          python3 ops.py fetch --session
+          python3 ops.py fetch --session --rows "$ROWS"
 
       - name: Install ffmpeg (fast path; no full apt mirror update)
         if: steps.fetch.outputs.exists == 'true' && inputs.post_videos
@@ -139,10 +152,10 @@ jobs:
             ${{ env.ANDROID_HOME }}/platform-tools
             ${{ env.ANDROID_HOME }}/platforms/android-${{ inputs.api_level }}
             ${{ env.ANDROID_HOME }}/system-images/android-${{ inputs.api_level }}/google_apis/x86_64
-          key: android-sdk-emulator-${{ runner.os }}-${{ inputs.api_level }}-google-apis-x86_64-v1
+          key: android-sdk-emulator-${{ runner.os }}-${{ inputs.api_level }}-google_apis-x86_64-v1
 
-      - name: Emulator - install, spoof, restore session, post, save session back
-        timeout-minutes: 25
+      - name: "Emulator - for each row: install, restore session, post, wipe"
+        timeout-minutes: 78
         id: emu
         if: steps.fetch.outputs.exists == 'true'
         continue-on-error: true
@@ -160,27 +173,27 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot-save -wipe-data -writable-system
           disable-animations: true
           script: python3 phone.py restore
-
-      - name: Write result for this row
-        if: always() && steps.row.outcome == 'success'
         env:
-          BACKUP_EXISTS: ${{ steps.fetch.outputs.exists }}
-        run: python3 ops.py finish restore
+          BATCH_ROWS: ${{ steps.fetch.outputs.ready }}
+
+      - name: Record rows the emulator never reached
+        if: always() && steps.fetch.outputs.exists == 'true'
+        run: python3 ops.py finish restore --rows "$ROWS"
 
       - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: restore-shots-${{ matrix.row }}
+          name: restore-shots-${{ matrix.slug }}
           path: screenshots/
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Upload row result
+      - name: Upload row results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: result-restore-${{ matrix.row }}
+          name: result-restore-${{ matrix.slug }}
           path: results/
           if-no-files-found: ignore
           retention-days: 1
