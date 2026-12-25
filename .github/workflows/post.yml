@@ -160,7 +160,9 @@ jobs:
             exit 1
           fi
           export PATH="$(dirname "$ADB_BIN"):$PATH"
-          echo "ADB executable: $ADB_BIN"
+          export ADB_SERIAL="emulator-5554"
+          echo "ADB executable: $ADB_BIN | target=$ADB_SERIAL"
+          "$ADB_BIN" start-server >/dev/null
           "$ADB_BIN" version
           GROUP='${{ join(matrix.group, ' ') }}'
           SLOT=0
