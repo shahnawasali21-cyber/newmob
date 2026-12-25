@@ -189,6 +189,9 @@ jobs:
             python3 ops.py patch-avd
 
             EMU_BIN="$(command -v emulator || echo "$ANDROID_HOME/emulator/emulator")"
+            # Reap a leftover process on the fixed port before starting this row's AVD.
+            "$ADB_BIN" -s "$ADB_SERIAL" emu kill >/dev/null 2>&1 || true
+            sleep 3
             "$EMU_BIN" -avd test -port 5554 \
               -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim \
               -camera-back none -no-metrics -no-snapshot -wipe-data -writable-system \
