@@ -30,9 +30,9 @@ permissions:
   contents: read
 
 env:
-  GEO_LAT: "43.6532"    # fake GPS used to pass Bluesky's Age Assurance wall (Toronto)
+  GEO_LAT: "43.6532"
   GEO_LON: "-79.3832"
-  RCLONE_REMOTE: mega   # name of the [remote] inside the RCLONE_CONF secret
+  RCLONE_REMOTE: mega
   MEGA_APK_ZIP: blueskyapk/bluesky-backup.zip
   MEGA_BACKUP_DIR: blueskybackup
   MEGA_POST_DIR: postmedia
@@ -53,12 +53,14 @@ jobs:
           LIMIT: ${{ inputs.limit }}
           GROUP_SIZE: ${{ inputs.accounts_per_job }}
         run: |
+          set -x
+          python3 --version
           pip install -q gspread google-auth
           python3 ops.py groups --mode loggedin --limit "${LIMIT:-0}" --group-size "${GROUP_SIZE:-3}"
 
   restore:
     needs: prepare
-    if: needs.prepare.outputs.groups != '[]'
+    if: needs.prepare.outputs.groups != '[]' && needs.prepare.outputs.groups != ''
     name: Restore + post group ${{ matrix.group }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -94,23 +96,15 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: Install ffmpeg (fast path; no full apt mirror update)
+      - name: Install ffmpeg (fast path)
         if: inputs.post_videos
         timeout-minutes: 6
         run: |
-          # Hosted Ubuntu images often already include ffmpeg; avoid apt-get update (it can
-          # spend many minutes syncing slow mirrors). Install from runner's package indexes.
-          if command -v ffmpeg >/dev/null 2>&1; then
-            echo "ffmpeg already available: $(command -v ffmpeg)"
-            ffmpeg -version | head -1
-            exit 0
-          fi
+          if command -v ffmpeg >/dev/null 2>&1; then ffmpeg -version | head -1; exit 0; fi
           if timeout 210s sudo apt-get install -y --no-install-recommends -qq \
               -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 ffmpeg; then
-            ffmpeg -version | head -1
-            exit 0
+            ffmpeg -version | head -1; exit 0
           fi
-          echo "apt ffmpeg install failed or timed out; trying a standalone static build."
           mkdir -p "$HOME/.local/bin"
           curl --retry 2 --connect-timeout 15 --max-time 150 -fsSL \
             https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz -o /tmp/ffmpeg-static.tar.xz
@@ -119,9 +113,7 @@ jobs:
           test -x "$FF_DIR/ffmpeg"
           install -m 0755 "$FF_DIR/ffmpeg" "$HOME/.local/bin/ffmpeg"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/ffmpeg" -version | head -1
 
-      # Cache Android SDK binaries and system image only. AVD userdata, app data, and sessions are outside this cache.
       - name: Cache Android SDK + emulator image (API-specific)
         uses: actions/cache@v4
         with:
@@ -134,11 +126,19 @@ jobs:
 
       - name: Ensure emulator + system image are installed
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            "platform-tools" "emulator" \
+          set -x
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls -la "$ANDROID_HOME" || true
+          SDKMGR="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+          echo "sdkmanager=$SDKMGR"
+          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          "$SDKMGR" "platform-tools" "emulator" \
             "platforms;android-$API_LEVEL" \
-            "system-images;android-$API_LEVEL;google_apis;x86_64" >/dev/null
+            "system-images;android-$API_LEVEL;google_apis;x86_64"
+          echo "adb: $(command -v adb || true)"
+          echo "emulator: $(command -v emulator || echo "$ANDROID_HOME/emulator/emulator")"
+          ls -la "$ANDROID_HOME/emulator/emulator" || true
+          ls -la "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" || true
 
       - name: Restore + post each account in this group on a clean emulator
         timeout-minutes: 80
@@ -151,32 +151,40 @@ jobs:
             SLOT=$((SLOT+1))
             echo "================ SLOT $SLOT: row $ROW ================"
             ENVFILE="/tmp/env-$ROW.sh"
-            python3 ops.py row-env "$ROW" --restore --out "$ENVFILE"
+            python3 ops.py row-env "$ROW" --restore --out "$ENVFILE" || { echo "row-env failed for $ROW"; continue; }
             # shellcheck disable=SC1090
             source "$ENVFILE"
             export RUN_TOKEN="${RUN_TOKEN}-${ROW}"
 
             echo "--- fetch session + APK for row $ROW (device $CHOICE) ---"
             rm -f session/bluesky-session.tar.zst
-            python3 ops.py fetch --session
+            python3 ops.py fetch --session || { echo "fetch failed for $ROW"; continue; }
 
             echo "--- boot clean emulator for row $ROW ---"
             export ANDROID_AVD_HOME="$HOME/.android/avd"
             mkdir -p "$ANDROID_AVD_HOME"
-            echo "no" | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
-              -n test -k "system-images;android-$API_LEVEL;google_apis;x86_64" -d pixel_6 --force >/dev/null
+            rm -rf "$ANDROID_AVD_HOME/test.avd" "$ANDROID_AVD_HOME/test.ini"
+            AVDMGR="$(command -v avdmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager")"
+            echo "no" | "$AVDMGR" create avd \
+              -n test -k "system-images;android-$API_LEVEL;google_apis;x86_64" -d pixel_6 --force
             python3 ops.py patch-avd
 
-            "$ANDROID_HOME/emulator/emulator" -avd test \
+            EMU_BIN="$(command -v emulator || echo "$ANDROID_HOME/emulator/emulator")"
+            "$EMU_BIN" -avd test \
               -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim \
               -camera-back none -no-metrics -no-snapshot -wipe-data -writable-system \
               >"/tmp/emulator-$ROW.log" 2>&1 &
             EMU_PID=$!
-            adb wait-for-device
+            echo "emulator pid=$EMU_PID; waiting for adb device..."
+            for i in $(seq 1 90); do
+              [ "$(adb get-state 2>/dev/null | tr -d '\r')" = "device" ] && break
+              sleep 2
+            done
             for i in $(seq 1 180); do
               [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break
               sleep 2
             done
+            echo "boot_completed=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
 
             echo "--- run phone.py restore for row $ROW ---"
             python3 phone.py restore || true
@@ -193,7 +201,7 @@ jobs:
             rm -f session/bluesky-session.tar.zst
           done
 
-      - name: Upload screenshots (per-slot captured by artifacts below)
+      - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -213,7 +221,7 @@ jobs:
 
   update-sheet:
     needs: [prepare, restore]
-    if: always() && needs.prepare.outputs.groups != '[]'
+    if: always() && needs.prepare.outputs.groups != '[]' && needs.prepare.outputs.groups != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -223,7 +231,8 @@ jobs:
           pattern: result-*
           path: results
           merge-multiple: true
-      - name: Write results to the Credentials tab (status + device + profile_status)
+      - name: Write results to the Credentials tab
         run: |
+          mkdir -p results
           pip install -q gspread google-auth
           python3 ops.py apply results
