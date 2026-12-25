@@ -22,8 +22,6 @@ DEFAULT_SHEET_ID = "1x1NvDQnNeEnbG-UIuMoPJg0wV4eeZgV1OqhZyWSs9mM"
 COLS = ["password", "username", "status", "device"]
 APK_ZIP = os.environ.get("MEGA_APK_ZIP", "blueskyapk/bluesky-backup.zip")
 BACKUP_DIR = os.environ.get("MEGA_BACKUP_DIR", "blueskybackup")
-POST_DIR = os.environ.get("MEGA_POST_DIR", "postmedia")
-DONE_DIR = os.environ.get("MEGA_DONE_DIR", "postmedia_posted")
 SESSION = "session/bluesky-session.tar.zst"
 SHOTS = "screenshots"
 RCLONE_CONF = os.path.expanduser("~/.config/rclone/rclone.conf")
@@ -187,17 +185,23 @@ def choose_media_remote(item):
         candidates = [explicit]
     else:
         candidates = pool
-    name = (item.get("file_name") or "").strip()
+    name = posixpath.basename((item.get("file_name") or "").strip().strip("/"))
+    cfg = load_settings()
+    upload_folder = cfg["upload_folder"]
     for chosen in candidates:
-        try:
-            path = mega_find(f"{POST_DIR}/{name}", root=POST_DIR, remote_name=chosen)
+        folder = rclone("lsf", rp(upload_folder, chosen), "--files-only", timeout=90, attempts=2)
+        if folder.returncode != 0:
+            log(f"upload_folder '{upload_folder}' unavailable on '{chosen}'; not searching outside it")
+            continue
+        if name in folder.stdout.splitlines():
+            path = f"{upload_folder}/{name}"
             item["mega_remote"] = chosen
             item["mega_path"] = path
-            log(f"media file '{name}' found on '{chosen}' at '{path}'")
+            item["move_folder"] = cfg["move_folder"]
+            log(f"media '{name}' found only by exact lookup in Settings upload_folder='{upload_folder}' on '{chosen}'")
             return chosen
-        except RuntimeError as e:
-            log(f"file not on '{chosen}': {str(e)[:220]}")
-    die(f"media '{name}' not found in configured remotes {candidates}. Add the remote's [megaN] config to RCLONE_CONF or specify mega_account in PostPlan.")
+        log(f"'{name}' not present directly in Settings upload_folder='{upload_folder}' on '{chosen}'")
+    die(f"media '{name}' not found directly in Settings upload_folder='{upload_folder}' on configured remotes {candidates}; no recursive or whole-drive search was attempted.")
 
 
 TRANSIENT = re.compile(r"previous auth keys failed|unexpected end of JSON|too many requests|EAGAIN|temporarily|"
@@ -469,6 +473,8 @@ DEFAULT_SETTINGS = [
     ["AUTO_CAPTIONS_ENABLED", "TRUE", "Generate a caption from the Description tab for each image/video post (TRUE/FALSE)"],
     ["hashtags_source", "credentials", "Hashtags to append: credentials (each account's Credentials.hashtags), postplan (PostPlan.hashtags), both, or none"],
     ["HASHTAG_POST_PERCENTAGE", "100", "Percentage of posts that include hashtags (0 = no hashtags, 100 = every post)"],
+    ["upload_folder", "postmedia", "Mega folder to read media files from (exact folder; no recursive or whole-drive search)"],
+    ["move_folder", "postmedia_posted", "Mega folder to move successfully posted media into"],
 ]
 
 
@@ -507,7 +513,9 @@ def load_settings():
             "LINK_PERCENTAGE": min(100, _int(raw.get("link_percentage"), 0)),
             "AUTO_CAPTIONS_ENABLED": str(raw.get("auto_captions_enabled", "true")).strip().lower() in ("1", "true", "yes", "on"),
             "hashtags_source": str(raw.get("hashtags_source", "credentials")).strip().lower() or "credentials",
-            "HASHTAG_POST_PERCENTAGE": min(100, _int(raw.get("hashtag_post_percentage"), 100))}
+            "HASHTAG_POST_PERCENTAGE": min(100, _int(raw.get("hashtag_post_percentage"), 100)),
+            "upload_folder": str(raw.get("upload_folder", "postmedia")).strip().strip("/") or "postmedia",
+            "move_folder": str(raw.get("move_folder", "postmedia_posted")).strip().strip("/") or "postmedia_posted"}
 
 
 def plan_types(n, img_pct, vid_pct):
@@ -923,8 +931,12 @@ def claim(kind):
     mark = f"claimed|{user}|{os.environ.get('RUN_TOKEN') or os.getpid()}"
     for _ in range(8):
         ws, vals, col = _plan()
+        posted_names = {posixpath.basename(_cell(vals, j, col["file_name"]).strip().strip("/")).lower()
+                        for j in range(1, len(vals)) if norm_status(_cell(vals, j, col["status"])) == "posted"}
         cands = [i for i in range(1, len(vals))
-                 if kind_of(_cell(vals, i, col["file_name"])) == kind and is_open(_cell(vals, i, col["status"]))]
+                 if kind_of(_cell(vals, i, col["file_name"])) == kind
+                 and is_open(_cell(vals, i, col["status"]))
+                 and posixpath.basename(_cell(vals, i, col["file_name"]).strip().strip("/")).lower() not in posted_names]
         if not cands:
             return None
         i = random.choice(cands[:10])
@@ -981,17 +993,19 @@ def counts():
 def post_download(item):
     for old in glob.glob("media/*"):
         os.remove(old)
-    name = item["file_name"].strip().strip("/")
+    name = posixpath.basename(item["file_name"].strip().strip("/"))
     media_remote = choose_media_remote(item)
-    src = item.get("mega_path") or mega_find(f"{POST_DIR}/{name}", root=POST_DIR, remote_name=media_remote)
-    return mega_get(src, os.path.join("media", "src_" + posixpath.basename(name)), media_remote)
+    src = item["mega_path"]
+    return mega_get(src, os.path.join("media", "src_" + name), media_remote)
 
 
 def post_move_done(item):
-    name = item["file_name"].strip().strip("/")
-    src = item.get("mega_path") or f"{POST_DIR}/{name}"
-    r = rclone("moveto", rp(src, item.get("mega_remote")), rp(f"{DONE_DIR}/{name}", item.get("mega_remote")), timeout=300)
-    log(f"moved on Mega: {src} -> {DONE_DIR}/{name}" if r.returncode == 0
+    name = posixpath.basename(item["file_name"].strip().strip("/"))
+    cfg = load_settings()
+    src = item.get("mega_path") or f"{cfg['upload_folder']}/{name}"
+    move_folder = item.get("move_folder") or cfg["move_folder"]
+    r = rclone("moveto", rp(src, item.get("mega_remote")), rp(f"{move_folder}/{name}", item.get("mega_remote")), timeout=300)
+    log(f"moved on Mega: {src} -> {move_folder}/{name}" if r.returncode == 0
         else "WARNING: could not move the file on Mega (status is already 'posted'): " + tail(r, 200))
 
 
