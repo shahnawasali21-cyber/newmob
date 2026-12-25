@@ -356,26 +356,32 @@ def cmd_pending(a):
     log(f"{len(rows)} account(s), {len(out)} selected ({a.mode}), {skipped} skipped (wrong password / suspended / 2FA)")
     print(json.dumps(out))
     gh_output("rows", json.dumps(out))
+    # Batch mode: chunk the rows so one GitHub job (one runner, one emulator, one IP)
+    # processes N accounts sequentially instead of one job per account.
+    size = max(1, a.group_size or 1)
+    groups = [",".join(str(r) for r in out[i:i + size]) for i in range(0, len(out), size)]
+    log(f"{len(groups)} job(s) of up to {size} account(s): {groups}")
+    gh_output("groups", json.dumps(
+        {"include": [{"group": g, "slug": g.replace(",", "-")} for g in groups]}))
 
 
-def cmd_row(a):
-    _, _, rows = accounts()
-    r = next((x for x in rows if x["_row"] == a.row), None)
-    if not r:
-        die(f"sheet row {a.row} has no username")
+def apply_row_env(r, device="random", restore=False):
+    """Export one account row's environment. Used by `ops.py row` and by the batch runner inside the
+    emulator, which switches accounts without leaving the process."""
+    row = r["_row"]
     if r["password"]:
         print(f"::add-mask::{r['password']}")
     dev = r["device"]
     if dev not in DEVICES:
-        if a.restore:
-            die(f"row {a.row}: no valid device in the sheet, cannot find its session backup")
+        if restore:
+            die(f"row {row}: no valid device in the sheet, cannot find its session backup")
         if dev:
             log(f"WARNING: unknown device '{dev}' in the sheet, choosing another")
-        dev = a.device if a.device in DEVICES else random.choice(list(DEVICES))
+        dev = device if device in DEVICES else random.choice(list(DEVICES))
     p = list(DEVICES[dev])
     if os.environ.get("BUILD_OVERRIDE", "").strip():
         p[4] = os.environ["BUILD_OVERRIDE"].strip()
-    env_set("BSKY_ROW", a.row)
+    env_set("BSKY_ROW", row)
     env_set("BSKY_USER", r["username"])
     # Account-specific bio/profile link from Credentials; no URL needed in PostPlan.
     env_set("BSKY_LINK", pick(r, "bio_link", "profile_link", "website", "link", "url"))
@@ -384,25 +390,82 @@ def cmd_row(a):
     env_set("CHOICE", dev)
     for k, v in zip(DEVICE_VARS, p):
         env_set(k, v)
-    log(f"row {a.row}: status='{r['status']}' device='{dev}' (build {p[4]})")
+    log(f"row {row}: status='{r['status']}' device='{dev}' (build {p[4]})")
+    return dev
+
+
+def load_row(row, device="random", restore=False):
+    _, _, rows = accounts()
+    r = next((x for x in rows if x["_row"] == row), None)
+    if not r:
+        die(f"sheet row {row} has no username")
+    return apply_row_env(r, device, restore)
+
+
+def cmd_row(a):
+    load_row(a.row, a.device, a.restore)
 
 
 # ============================================================ commands: Mega fetch
+def parse_rows(text):
+    """'5,9,12' -> [5, 9, 12]"""
+    return [int(x) for x in re.split(r"[,\s]+", text or "") if x.strip().isdigit()]
+
+
 def cmd_fetch(a):
     setup_rclone()
     backup_remote = os.environ.get("MEGA_BACKUP_REMOTE", "mega1")
     if a.session:
-        name = backup_name()
-        env_set("BACKUP_NAME", name)
-        r = rclone("lsf", rp(BACKUP_DIR, backup_remote), "--files-only", timeout=300)
-        have = r.stdout.splitlines() if r.returncode == 0 else []
-        log(f"backups in {BACKUP_DIR}/: {have or '(none)'}")
-        if name not in have:
-            log(f"no backup named '{name}'")
-            gh_output("exists", "false")
-            return
-        gh_output("exists", "true")
-        mega_get(f"{BACKUP_DIR}/{name}", SESSION, backup_remote)
+        rows = parse_rows(a.rows)
+        if rows:
+            # Batch mode: one download pass for all accounts this job will run, each session stored
+            # under its own sheet row so accounts can never restore another account's tokens.
+            _, _, all_rows = accounts()
+            by_row = {r["_row"]: r for r in all_rows}
+            listing = rclone("lsf", rp(BACKUP_DIR, backup_remote), "--files-only", timeout=300)
+            have = listing.stdout.splitlines() if listing.returncode == 0 else []
+            log(f"backups in {BACKUP_DIR}/: {len(have)} file(s)")
+            ready = []
+            for n in rows:
+                r = by_row.get(n)
+                if not r:
+                    log(f"row {n}: not in the sheet")
+                    write_result_for(n, "", "failed - not in sheet")
+                    continue
+                try:
+                    dev = apply_row_env(r, restore=True)
+                except SystemExit as e:
+                    log(f"row {n}: {e}")
+                    write_result_for(n, r["username"], "failed - no device in sheet")
+                    continue
+                name = backup_name()
+                dest = f"session/bluesky-session-{n}.tar.zst"
+                if name not in have:
+                    log(f"row {n}: no session backup named '{name}'")
+                    write_result_for(n, r["username"], "failed - no session backup", dev)
+                    continue
+                try:
+                    mega_get(f"{BACKUP_DIR}/{name}", dest, backup_remote)
+                except RuntimeError as e:
+                    log(f"row {n}: {e}")
+                    write_result_for(n, r["username"], "failed - session download", dev)
+                    continue
+                ready.append(n)
+            gh_output("exists", "true" if ready else "false")
+            gh_output("ready", ",".join(map(str, ready)))
+            log(f"{len(ready)}/{len(rows)} row(s) ready: {ready}")
+        else:
+            name = backup_name()
+            env_set("BACKUP_NAME", name)
+            r = rclone("lsf", rp(BACKUP_DIR, backup_remote), "--files-only", timeout=300)
+            have = r.stdout.splitlines() if r.returncode == 0 else []
+            log(f"backups in {BACKUP_DIR}/: {have or '(none)'}")
+            if name not in have:
+                log(f"no backup named '{name}'")
+                gh_output("exists", "false")
+                return
+            gh_output("exists", "true")
+            mega_get(f"{BACKUP_DIR}/{name}", SESSION, backup_remote)
     try:
         zip_path = mega_get(mega_find(APK_ZIP, remote_name=backup_remote), "apk/bluesky-backup.zip", backup_remote)
     except RuntimeError as e:
@@ -1124,18 +1187,34 @@ def upload_backup():
     return "failed - mega storage full" if re.search(r"quota|storage|full|-17", last, re.I) else "failed - backup upload"
 
 
-def write_result(status, profile_status=""):
-    row, user = int(os.environ["BSKY_ROW"]), os.environ["BSKY_USER"]
+def write_result_for(row, user, status, device="", profile_status=""):
+    """One result file per sheet row; the batch runner writes one of these per account it processes."""
     write_text(f"results/result-{row}.json", json.dumps(
-        {"row": row, "username": user, "status": status, "device": os.environ.get("CHOICE", ""),
+        {"row": row, "username": user, "status": status, "device": device,
          "profile_status": profile_status}))
     log(f"row {row}: result '{status}' recorded")
+
+
+def write_result(status, profile_status=""):
+    write_result_for(int(os.environ["BSKY_ROW"]), os.environ["BSKY_USER"], status,
+                     os.environ.get("CHOICE", ""), profile_status)
 
 
 def cmd_finish(a):
     status = read_text(f"{SHOTS}/login_status.txt")
     print(f"login status: {status or '<none>'} | reason: {read_text(SHOTS + '/login_reason.txt', '<none>')}")
     if a.mode == "restore":
+        rows = parse_rows(a.rows)
+        if rows:
+            # Batch mode: the emulator script already wrote results for the accounts it reached.
+            # Anything without a result file means the job died before that account ran.
+            _, _, all_rows = accounts()
+            by_row = {r["_row"]: r for r in all_rows}
+            for n in rows:
+                if not os.path.exists(f"results/result-{n}.json"):
+                    r = by_row.get(n, {})
+                    write_result_for(n, r.get("username", ""), "failed - emulator error", r.get("device", ""))
+            return
         if os.environ.get("BACKUP_EXISTS") == "false":
             return write_result("failed")
         if not status:
@@ -1203,12 +1282,16 @@ def main():
     x.add_argument("--mode", default="pending", choices=["pending", "loggedin"])
     x.add_argument("--limit", type=lambda v: int(v) if str(v).strip().isdigit() else 0, default=0)
     x.add_argument("--include-blocked", action="store_true")
+    x.add_argument("--group-size", type=int, default=1,
+                   help="accounts (sheet rows) processed sequentially per GitHub job/emulator")
     x = s.add_parser("row"); x.set_defaults(f=cmd_row)
     x.add_argument("row", type=int); x.add_argument("--device", default="random"); x.add_argument("--restore", action="store_true")
     x = s.add_parser("fetch"); x.set_defaults(f=cmd_fetch); x.add_argument("--session", action="store_true")
+    x.add_argument("--rows", default="", help="comma-separated sheet rows to fetch sessions for (batch mode)")
     s.add_parser("plan").set_defaults(f=cmd_plan)
     s.add_parser("patch-avd").set_defaults(f=cmd_patch_avd)
     x = s.add_parser("finish"); x.set_defaults(f=cmd_finish); x.add_argument("mode", choices=["login", "restore"])
+    x.add_argument("--rows", default="", help="comma-separated sheet rows this job was supposed to process")
     x = s.add_parser("apply"); x.set_defaults(f=cmd_apply); x.add_argument("dir", nargs="?", default="results")
     a = p.parse_args()
     a.f(a)

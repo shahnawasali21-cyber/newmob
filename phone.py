@@ -19,6 +19,20 @@ USER, PASS = os.environ.get("BSKY_USER", ""), os.environ.get("BSKY_PASS", "")
 os.makedirs(OUT, exist_ok=True)
 
 
+def refresh_account():
+    """Re-read the account for the current sheet row. The batch runner switches accounts inside one
+    emulator, so module globals cannot be fixed at import time."""
+    global USER, PASS
+    USER = os.environ.get("BSKY_USER", "")
+    PASS = os.environ.get("BSKY_PASS", "")
+    return USER
+
+
+def sess():
+    """This account's session archive: one file per sheet row in batch mode."""
+    return os.environ.get("SESSION_FILE") or ops.SESSION
+
+
 def log(*a):
     line = f"[{time.strftime('%H:%M:%S')}] " + " ".join(str(x) for x in a)
     print(line, flush=True)
@@ -339,6 +353,40 @@ def spoof_device():
     home_shot("bluesky_after_spoof")
 
 
+def reset_app():
+    """Log the previous account out completely before the next one runs.
+
+    Uninstalling removes the app's private data (session tokens, account cache, notification state),
+    its granted permissions and its external files. Media pushed for the last post is deleted too, so
+    nothing from account A can be read by account B in the same emulator.
+    """
+    log(f"== clearing all traces of {PKG} ==")
+    adb("shell", "am", "force-stop", PKG, timeout=60)
+    adb_rc("uninstall", PKG, timeout=180)
+    adb("shell", "rm", "-rf",
+        f"/data/data/{PKG}", f"/data/user/0/{PKG}", f"/data/user_de/0/{PKG}",
+        f"/sdcard/Android/data/{PKG}", f"/sdcard/Android/media/{PKG}", f"/sdcard/Android/obb/{PKG}",
+        "/data/local/tmp/session.tar", "/data/local/tmp/patch.sh", timeout=180)
+    adb("shell", "rm", "-rf", "/sdcard/Movies/post.mp4", "/sdcard/Pictures/post.jpg",
+        "/sdcard/Download/post.mp4", "/sdcard/Download/post.jpg", timeout=120)
+    adb("shell", "sync")
+    if PKG in adb("shell", "pm", "list", "packages", timeout=60):
+        raise RuntimeError("Bluesky is still installed after the reset")
+    log("app data, permissions, external files and pushed media cleared")
+
+
+def spoof_if_needed():
+    """Apply the account's own device profile, but skip the two reboots when it is already running."""
+    e = os.environ
+    current = adb("shell", "getprop", "ro.product.model").strip()
+    if current == e["DEVICE_MODEL"]:
+        adb("shell", "wm", "size", f"{e['SCREEN_W']}x{e['SCREEN_H']}")
+        adb("shell", "wm", "density", e["SCREEN_DPI"])
+        log(f"device profile already matches ({current}); screen set to {e['SCREEN_W']}x{e['SCREEN_H']}")
+        return
+    spoof_device()
+
+
 # ============================================================ session pack / restore
 def session_pack(out, min_size=2048):
     """Only the app's private data (the logged-in session), a few MB instead of the whole emulator."""
@@ -368,7 +416,7 @@ def session_restore():
     uid = adb("shell", "stat", "-c", "%u", f"/data/data/{PKG}").strip()
     if not uid.isdigit():
         raise RuntimeError("cannot read the app uid")
-    tar = subprocess.run(["zstd", "-dc", ops.SESSION], capture_output=True, check=True).stdout
+    tar = subprocess.run(["zstd", "-dc", sess()], capture_output=True, check=True).stdout
     with open("/tmp/session.tar", "wb") as f:
         f.write(tar)
     adb("push", "/tmp/session.tar", "/data/local/tmp/session.tar", timeout=300)
@@ -390,7 +438,7 @@ def session_save_back():
         session_pack("session/new-session.tar.zst", min_size=50000)
     except Exception as e:
         return log(f"WARNING: new session archive not usable ({e}) - Mega backup left unchanged")
-    ops.mega_put(ops.SESSION, f"{ops.BACKUP_DIR}/{name}.prev", remote_name=os.environ.get("MEGA_BACKUP_REMOTE", "mega1"))
+    ops.mega_put(sess(), f"{ops.BACKUP_DIR}/{name}.prev", remote_name=os.environ.get("MEGA_BACKUP_REMOTE", "mega1"))
     ok, out = ops.mega_put("session/new-session.tar.zst", f"{ops.BACKUP_DIR}/{name}", retries=5, remote_name=os.environ.get("MEGA_BACKUP_REMOTE", "mega1"))
     log(f"session saved back to Mega as '{name}' (old one kept as .prev)" if ok else "WARNING: could not save the session back to Mega: " + out[-200:])
 
@@ -1040,8 +1088,11 @@ def cmd_login():
 
 
 def cmd_restore():
-    if not os.path.getsize(ops.SESSION):
-        raise RuntimeError(f"{ops.SESSION} is empty")
+    rows = ops.parse_rows(os.environ.get("BATCH_ROWS", ""))
+    if rows:
+        return run_batch(rows)
+    if not os.path.getsize(sess()):
+        raise RuntimeError(f"{sess()} is empty")
     install_app()
     spoof_device()
     set_geo()
@@ -1054,6 +1105,78 @@ def cmd_restore():
         session_save_back()
     adb("shell", "am", "force-stop", PKG)
     return 0 if ok else 1
+
+
+def run_batch(rows):
+    """Run several sheet rows in one emulator on one GitHub runner (one IP).
+
+    Per account: load its own row -> wipe the previous account -> install -> apply its device
+    profile -> restore its session -> post -> save the session back. Each account keeps its own
+    result file, so one failing account does not hide the others.
+    """
+    budget = int(os.environ.get("BATCH_TIME_BUDGET", "2700"))   # seconds, below the job timeout
+    t0, results = time.time(), []
+    log(f"batch: {len(rows)} account(s) -> rows {rows}, {budget // 60} min budget")
+    for i, row in enumerate(rows, 1):
+        left = budget - (time.time() - t0)
+        if left < 300:
+            log(f"row {row}: only {int(left)}s left of the batch budget - skipping")
+            results.append({"row": row, "status": "skipped - batch time budget"})
+            ops.write_result_for(row, "", "skipped - batch time budget", os.environ.get("CHOICE", ""))
+            continue
+        log(f"\n{'=' * 66}\naccount {i}/{len(rows)}: sheet row {row}\n{'=' * 66}")
+        try:
+            ops.load_row(row, restore=True)
+        except SystemExit as e:
+            log(f"row {row}: {e}")
+            results.append({"row": row, "status": "failed - no device/session in sheet"})
+            ops.write_result_for(row, "", "failed - no device/session in sheet", "")
+            continue
+        except Exception as e:
+            log(f"row {row}: could not load the sheet row: {type(e).__name__}: {e}")
+            results.append({"row": row, "status": "failed - sheet read"})
+            ops.write_result_for(row, "", "failed - sheet read", "")
+            continue
+        refresh_account()
+        ops.env_set("SESSION_FILE", f"session/bluesky-session-{row}.tar.zst")
+        ops.env_set("BACKUP_NAME", ops.backup_name())
+        if i > 1:
+            reset_app()
+        shutil.rmtree("media", ignore_errors=True)
+        for stale in ("login_status.txt", "login_reason.txt", "post_summary.json"):
+            try:
+                os.remove(f"{OUT}/{stale}")
+            except OSError:
+                pass
+        status = "failed - emulator error"
+        try:
+            if not os.path.exists(sess()) or not os.path.getsize(sess()):
+                raise RuntimeError("session archive for this row is missing")
+            install_app()
+            spoof_if_needed()
+            set_geo()
+            session_restore()
+            ok = login("restored_logged_in", stop_if_signed_out=True)
+            log("session check:", ops.read_text(f"{OUT}/login_reason.txt"))
+            if ok and os.environ.get("POST_VIDEOS", "true") == "true":
+                post_all()
+            if ok and os.environ.get("SAVE_SESSION", "true") == "true":
+                session_save_back()
+            adb("shell", "am", "force-stop", PKG)
+            status = ops.read_text(f"{OUT}/login_status.txt") or ("logged in" if ok else "failed - login")
+        except Exception as e:
+            log(f"row {row} ABORT: {type(e).__name__}: {e}")
+            try:
+                snap(f"fail_row{row}")
+            except Exception:
+                pass
+            status = f"failed - {type(e).__name__}"
+        ops.write_result_for(row, USER, status, os.environ.get("CHOICE", ""))
+        results.append({"row": row, "status": status})
+        log(f"account {i}/{len(rows)} (row {row}) finished: {status}")
+    ops.write_text(f"{OUT}/batch_summary.json", json.dumps(results))
+    log("batch summary:", results)
+    return 0 if results and all(r["status"] == "logged in" for r in results) else 1
 
 
 if __name__ == "__main__":
