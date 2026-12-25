@@ -145,6 +145,23 @@ jobs:
         continue-on-error: true
         run: |
           set -u
+          # Android SDK tools are not guaranteed to be on PATH in a fresh Actions shell.
+          # Install step above ensures platform-tools; prepend all SDK tool locations here.
+          : "${ANDROID_HOME:=${ANDROID_SDK_ROOT:-$HOME/android-sdk}}"
+          export ANDROID_HOME
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          ADB_BIN="$ANDROID_HOME/platform-tools/adb"
+          if [ ! -x "$ADB_BIN" ]; then
+            ADB_BIN="$(command -v adb || true)"
+          fi
+          if [ -z "$ADB_BIN" ] || [ ! -x "$ADB_BIN" ]; then
+            echo "FATAL: adb not found. ANDROID_HOME=$ANDROID_HOME"
+            ls -la "$ANDROID_HOME/platform-tools" || true
+            exit 1
+          fi
+          export PATH="$(dirname "$ADB_BIN"):$PATH"
+          echo "ADB executable: $ADB_BIN"
+          "$ADB_BIN" version
           GROUP='${{ join(matrix.group, ' ') }}'
           SLOT=0
           for ROW in $GROUP; do
