@@ -187,31 +187,33 @@ jobs:
             python3 ops.py patch-avd
 
             EMU_BIN="$(command -v emulator || echo "$ANDROID_HOME/emulator/emulator")"
-            "$EMU_BIN" -avd test \
+            "$EMU_BIN" -avd test -port 5554 \
               -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim \
               -camera-back none -no-metrics -no-snapshot -wipe-data -writable-system \
               >"/tmp/emulator-$ROW.log" 2>&1 &
             EMU_PID=$!
             echo "emulator pid=$EMU_PID; waiting for adb device..."
             for i in $(seq 1 90); do
-              [ "$(adb get-state 2>/dev/null | tr -d '\r')" = "device" ] && break
+              [ "$("$ADB_BIN" -s "$ADB_SERIAL" get-state 2>/dev/null | tr -d '\r')" = "device" ] && break
               sleep 2
             done
             for i in $(seq 1 180); do
-              [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break
+              [ "$("$ADB_BIN" -s "$ADB_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break
               sleep 2
             done
-            echo "boot_completed=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
+            echo "boot_completed=$("$ADB_BIN" -s "$ADB_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
 
             echo "--- run phone.py restore for row $ROW ---"
-            python3 phone.py restore || true
+            rm -f screenshots/login_status.txt screenshots/login_reason.txt screenshots/post_summary.json
+            RESTORE_RC=0
+            python3 phone.py restore || RESTORE_RC=$?
 
-            echo "--- finish row $ROW ---"
-            BACKUP_EXISTS="$( [ -s session/bluesky-session.tar.zst ] && echo true || echo false )" \
+            echo "--- finish row $ROW (restore_rc=$RESTORE_RC) ---"
+            BACKUP_EXISTS="$( [ "$RESTORE_RC" -eq 0 ] && [ -s session/bluesky-session.tar.zst ] && echo true || echo false )" \
               python3 ops.py finish restore || true
 
             echo "--- kill + wipe emulator for row $ROW ---"
-            adb emu kill || true
+            "$ADB_BIN" -s "$ADB_SERIAL" emu kill || true
             kill "$EMU_PID" 2>/dev/null || true
             sleep 5
             rm -rf "$ANDROID_AVD_HOME/test.avd" "$ANDROID_AVD_HOME/test.ini"
