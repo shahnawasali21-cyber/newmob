@@ -398,22 +398,51 @@ def session_restore():
 
 
 def session_save_back():
+    """Refresh Mega only after a verified logged-in UI and a valid local session archive."""
     name = os.environ.get("BACKUP_NAME")
     if not (name and shutil.which("rclone")):
-        return
+        log("session backup update skipped: backup name or rclone missing")
+        return False
+    remote = os.environ.get("MEGA_BACKUP_REMOTE", "mega1")
+    active = f"{ops.BACKUP_DIR}/{name}"
+    previous = f"{active}.prev"
+    staged = f"{active}.new"
     try:
         session_pack("session/new-session.tar.zst", min_size=50000)
+        local_size = os.path.getsize("session/new-session.tar.zst")
+        # Stage the new archive first. Never overwrite the active backup with an
+        # unverified/empty upload.
+        ok, out = ops.mega_put("session/new-session.tar.zst", staged, retries=5, remote_name=remote)
+        if not ok:
+            raise RuntimeError("staging upload failed: " + out[-300:])
+        listing = ops.rclone("lsf", "--format", "sp", ops.rp(ops.BACKUP_DIR, remote), timeout=120)
+        staged_size = next((line.split(";", 1)[0] for line in listing.stdout.splitlines()
+                            if line.split(";", 1)[-1] == name + ".new"), "")
+        if listing.returncode != 0 or staged_size != str(local_size):
+            raise RuntimeError(f"staged backup size mismatch (local={local_size}, Mega={staged_size or 'missing'})")
+        # Preserve last-known-good active backup as .prev before promoting staged.
+        old = ops.rclone("copyto", ops.rp(active, remote), ops.rp(previous, remote), timeout=300)
+        if old.returncode != 0:
+            log("no existing active backup to preserve, or copy to .prev failed: " + ops.tail(old, 200))
+        promote = ops.rclone("moveto", ops.rp(staged, remote), ops.rp(active, remote), timeout=300)
+        if promote.returncode != 0:
+            raise RuntimeError("could not promote verified staged backup: " + ops.tail(promote, 300))
+        final_listing = ops.rclone("lsf", "--format", "sp", ops.rp(ops.BACKUP_DIR, remote), timeout=120)
+        final_size = next((line.split(";", 1)[0] for line in final_listing.stdout.splitlines()
+                           if line.split(";", 1)[-1] == name), "")
+        if final_listing.returncode != 0 or final_size != str(local_size):
+            raise RuntimeError(f"final backup verification failed (local={local_size}, Mega={final_size or 'missing'})")
+        log(f"VERIFIED fresh session backup uploaded to Mega: {active} ({local_size} bytes); prior backup kept as .prev")
+        return True
     except Exception as e:
-        return log(f"WARNING: new session archive not usable ({e}) - Mega backup left unchanged")
-    ops.mega_put(ops.SESSION, f"{ops.BACKUP_DIR}/{name}.prev", remote_name=os.environ.get("MEGA_BACKUP_REMOTE", "mega1"))
-    ok, out = ops.mega_put("session/new-session.tar.zst", f"{ops.BACKUP_DIR}/{name}", retries=5, remote_name=os.environ.get("MEGA_BACKUP_REMOTE", "mega1"))
-    log(f"session saved back to Mega as '{name}' (old one kept as .prev)" if ok else "WARNING: could not save the session back to Mega: " + out[-200:])
+        log(f"WARNING: session backup refresh failed; existing active backup was preserved when possible: {type(e).__name__}: {e}")
+        return False
 
 
 # ============================================================ login
 TWOFA = r"2fa|two.factor|confirmation code|verification code|sign.?in code|code (has been )?sent"
-ERR_PASSWORD = r"invalid (identifier|username)|incorrect (username|password|identifier)|invalid password|wrong password|identifier or password"
-ERR_SUSPENDED = r"suspended|taken down|deactivated|account is disabled|has been banned"
+ERR_PASSWORD = r"invalid (identifier|username|email)|incorrect (username|password|identifier|email)|invalid password|wrong password|identifier or password|email or password|email address.*not valid"
+ERR_SUSPENDED = r"suspended|taken down|deactivated|account is disabled|has been banned|account.*disabled|account.*removed"
 ERR_RATE = r"rate limit|too many (requests|attempts)"
 ERR_NET = r"network request failed|unable to (connect|contact)|could.?n.t connect|no internet|connection (error|failed)"
 DISMISS = r"^(Skip|Not now|Maybe later|Close|Dismiss|Done|Got it|OK|Continue|Later|No thanks)$"
@@ -548,11 +577,11 @@ def login(shot_name="logged_in", stop_if_signed_out=False):
         if find(nodes, TWOFA, FT):
             return finish_login(False, "2FA required", "Bluesky asked for an email confirmation code", shot_name)
         if find(nodes, ERR_SUSPENDED, FT):
-            return finish_login(False, "account suspended", "Bluesky reports the account as suspended / taken down", shot_name)
+            return finish_login(False, "account suspended / taken down", "Bluesky reports the account as suspended / taken down; marked blocked and skipped on future runs", shot_name)
         if find(nodes, ERR_RATE, FT):
             return finish_login(False, "rate limited", "Bluesky is rate limiting logins", shot_name)
         if S["submitted"] and find(nodes, ERR_PASSWORD, FT):
-            return finish_login(False, "wrong password", "Bluesky says the username or password is invalid", shot_name)
+            return finish_login(False, "wrong password/email", "Bluesky says the account identifier/email or password is invalid; marked blocked and skipped on future runs", shot_name)
         if S["submitted"] and find(nodes, ERR_NET, FT):
             S["net"] += 1
             if S["net"] >= 3:
@@ -1036,7 +1065,7 @@ def cmd_restore():
     spoof_device()
     set_geo()
     session_restore()
-    ok = login("restored_logged_in", stop_if_signed_out=True)
+    ok = login("restored_logged_in", stop_if_signed_out=False)
     log("session check:", ops.read_text(f"{OUT}/login_reason.txt"))
     if ok and os.environ.get("POST_VIDEOS", "true") == "true":
         post_all()
