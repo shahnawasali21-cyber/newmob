@@ -324,8 +324,10 @@ def backup_name():
 
 # ============================================================ commands: accounts / device
 def is_blocked(row):
+    """Only definitive invalid credentials or disabled/taken-down accounts are skipped."""
     n = norm_status(row.get("status"))
-    return any(k in n for k in ("wrongpassword", "suspended", "2fa"))
+    return any(k in n for k in ("wrongpassword", "wrongpasswordemail", "invalidcredentials",
+                                "suspended", "takendown", "deactivated", "accountdisabled", "banned"))
 
 
 def _select_rows(a):
@@ -353,7 +355,7 @@ def cmd_pending(a):
         log(f"pending failed: {type(e).__name__}: {e}")
         gh_output("rows", "[]")
         sys.exit(1)
-    log(f"{len(rows)} account(s), {len(out)} selected ({a.mode}), {skipped} skipped (wrong password / suspended / 2FA)")
+    log(f"{len(rows)} account(s), {len(out)} selected ({a.mode}), {skipped} skipped (confirmed wrong password/email or suspended/taken-down)")
     print(json.dumps(out))
     gh_output("rows", json.dumps(out))
 
@@ -368,7 +370,7 @@ def cmd_groups(a):
         sys.exit(1)
     size = max(1, a.group_size)
     groups = [out[i:i + size] for i in range(0, len(out), size)]
-    log(f"{len(rows)} account(s), {len(out)} selected, {len(groups)} group(s) of {size}, {skipped} skipped")
+    log(f"{len(rows)} account(s), {len(out)} selected, {len(groups)} group(s) of {size}, {skipped} skipped (confirmed invalid credentials or suspended/taken-down only)")
     print(json.dumps(groups))
     gh_output("groups", json.dumps(groups))
 
