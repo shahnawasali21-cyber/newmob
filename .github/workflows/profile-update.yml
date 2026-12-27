@@ -7,6 +7,12 @@ on:
         description: "Max logged-in accounts to update (0 = all needing profile setup)"
         default: "0"
 
+# Serialize every run of this workflow, including prepare and sheet writeback.
+# Keep the active run alive when another manual run is started.
+concurrency:
+  group: bluesky-profile-setup
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
