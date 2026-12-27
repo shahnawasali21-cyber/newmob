@@ -38,6 +38,12 @@ on:
         description: "Optional: override the Build number (empty = use the preset)"
         default: ""
 
+# Share the profile-setup lock with the profile-only workflow so both workflows
+# cannot claim or edit the same account/profile data at the same time.
+concurrency:
+  group: bluesky-profile-setup
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
