@@ -1021,17 +1021,15 @@ def cmd_plan(_):
 # ============================================================ profile (AT Protocol, no UI)
 UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
 MAX_BLOB = 950_000
+PROFILE_TAB = "ProfileSetup"
+PROFILE_HEADERS = ["full_name", "username", "bio_description", "avatar_file", "cover_file", "mega_account", "status", "assigned_to"]
 
 
 def http(method, url, body=None, headers=None, raw=False):
     h = {"User-Agent": UA, **(headers or {})}
-    data = None
-    if body is not None:
-        if isinstance(body, (bytes, bytearray)):
-            data = bytes(body)
-        else:
-            data = json.dumps(body).encode()
-            h.setdefault("Content-Type", "application/json")
+    data = body if isinstance(body, (bytes, bytearray)) else json.dumps(body).encode() if body is not None else None
+    if body is not None and not isinstance(body, (bytes, bytearray)):
+        h.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=data, method=method, headers=h)
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
@@ -1052,7 +1050,7 @@ def shrink(img):
     try:
         from PIL import Image
     except ImportError:
-        raise RuntimeError("avatar is too big or not jpeg/png and Pillow is not installed")
+        raise RuntimeError("avatar/cover too large or unsupported and Pillow is not installed")
     im = Image.open(io.BytesIO(img)).convert("RGB")
     side = min(im.size)
     l, t = (im.width - side) // 2, (im.height - side) // 2
@@ -1062,41 +1060,136 @@ def shrink(img):
         im.resize((min(size, side),) * 2).save(out, "JPEG", quality=q)
         if out.tell() <= MAX_BLOB:
             return out.getvalue(), "image/jpeg"
-    raise RuntimeError("could not shrink the avatar under 1 MB")
+    raise RuntimeError("could not shrink profile image under 1 MB")
 
 
-def build_bio(bio, link):
-    link = link.strip()
-    if not link or link.lower() in bio.lower():
-        return bio[:256]
-    room = 256 - len(link) - 1
-    if room <= 0:
-        return link[:256]
-    return bio[:room].rstrip() + "\n" + link if bio else link
+def profile_sheet():
+    import gspread
+    b = book()
+    try:
+        ws = retry(b.worksheet, PROFILE_TAB)
+    except gspread.WorksheetNotFound:
+        ws = retry(b.add_worksheet, PROFILE_TAB, 100, len(PROFILE_HEADERS))
+        retry(ws.update, range_name="A1", values=[PROFILE_HEADERS])
+        log("created ProfileSetup tab with required columns")
+    vals = retry(ws.get_all_values)
+    hdr = [canon(x) for x in (vals[0] if vals else [])]
+    for col in PROFILE_HEADERS:
+        if canon(col) not in hdr:
+            ws.update_cell(1, len(hdr) + 1, col)
+            hdr.append(canon(col))
+    rows = []
+    for n, cells in enumerate(vals[1:], 2):
+        d = {h: v.strip() for h, v in zip(hdr, cells) if h}
+        d["_row"] = n
+        if d.get("username") or d.get("full_name"):
+            rows.append(d)
+    return ws, hdr, rows
+
+
+def select_profile(profile_rows, account_user):
+    user = norm_user(account_user).split(".bsky.social")[0]
+    assigned = next((r for r in profile_rows if norm_user(r.get("assigned_to")) == user
+                     and norm_status(r.get("status")) == "assigned"), None)
+    if assigned:
+        return assigned
+    exact = next((r for r in profile_rows if norm_user(r.get("username")).split(".bsky.social")[0] == user
+                  and not r.get("status") and not r.get("assigned_to")), None)
+    return exact or next((r for r in profile_rows if not r.get("status") and not r.get("assigned_to")), None)
+
+
+def short_profile_bio(raw, limit=256):
+    text = re.sub(r"\s+", " ", html.unescape(raw or "")).strip()
+    if len(text) <= limit:
+        return text
+    out = ""
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        candidate = (out + " " + sentence).strip()
+        if len(candidate) > limit:
+            break
+        out = candidate
+    if out:
+        return out
+    out = ""
+    for word in text.split():
+        candidate = (out + " " + word).strip()
+        if len(candidate) > limit:
+            break
+        out = candidate
+    return out.rstrip(" ,;:-") + ("." if out and out[-1] not in ".!?" else "")
+
+
+def upload_profile_image(file_path, remote_hint, pds, auth, label):
+    if not file_path:
+        return None
+    if file_path.lower().startswith(("http://", "https://")):
+        img = http("GET", file_path, raw=True)
+    else:
+        setup_rclone()
+        with tempfile.TemporaryDirectory() as td:
+            remotes = media_remotes()
+            if remote_hint in remotes:
+                remotes = [remote_hint] + [x for x in remotes if x != remote_hint]
+            last = None
+            for rem in remotes:
+                try:
+                    path = mega_find(file_path, os.environ.get("MEGA_AVATAR_DIR", ""), rem)
+                    img = open(mega_get(path, os.path.join(td, os.path.basename(file_path)), rem), "rb").read()
+                    break
+                except Exception as e:
+                    last = e
+            else:
+                raise RuntimeError(f"could not locate profile image '{file_path}' on media remotes: {last}")
+    img, mime = shrink(img)
+    up = http("POST", f"{pds}/xrpc/com.atproto.repo.uploadBlob", img, headers={**auth, "Content-Type": mime})
+    log(f"{label} uploaded ({len(img)} bytes)")
+    return up["blob"]
+
+
+def profile_handle(base, pds, auth):
+    stem = re.sub(r"[^a-z0-9-]", "", norm_user(base).split(".bsky.social")[0]).strip("-") or "profile"
+    stem = stem[:18].strip("-")
+    candidates = [stem + ".bsky.social"]
+    candidates += [f"{stem}{i}.bsky.social" for i in range(2, 100)]
+    candidates += [f"{stem}{letter}.bsky.social" for letter in "abcdefghijklmnopqrstuvwxyz"]
+    for candidate in candidates:
+        try:
+            http("POST", f"{pds}/xrpc/com.atproto.identity.updateHandle", {"handle": candidate}, headers=auth)
+            log("handle changed to " + candidate)
+            return candidate
+        except RuntimeError as e:
+            msg = str(e).lower()
+            if any(x in msg for x in ("taken", "not available", "unavailable", "invalid handle")):
+                continue
+            if "400" in msg:
+                continue
+            raise
+    raise RuntimeError(f"no available handle found based on '{stem}'")
 
 
 def set_profile():
-    """Update only accounts whose Credentials profile_status is not already updated."""
-    ws, hdr, rows = accounts()
-    row = my_row(rows)
-    if not row:
-        return "skipped - account row not found in the sheet", ""
-    previous = norm_status(pick(row, "profile_status", "profile_setup_status"))
-    if previous in ("updated", "profilesaved"):
-        return "skipped - profile already updated in Credentials", "updated"
-    if "profile_status" not in hdr:
-        ws.update_cell(1, len(hdr) + 1, "profile_status")
-        hdr.append("profile_status")
-    user, password = os.environ.get("BSKY_USER", ""), os.environ.get("BSKY_PASS") or row["password"]
-    name = pick(row, "display_name", "displayname", "name")
-    bio, avatar = pick(row, "bio"), pick(row, "avatar", "avatar_url", "avatar_file")
-    link, pronouns = pick(row, "bio_link", "biolink", "link"), os.environ.get("PRONOUNS", "she/her")
-    if not (name or bio or avatar or link or pronouns):
-        return "skipped - nothing to set", ""
-    try:
-        s = http("POST", "https://bsky.social/xrpc/com.atproto.server.createSession", {"identifier": user, "password": password})
-    except RuntimeError as e:
-        return f"failed - api login: {e}", ""
+    cfg = load_settings()
+    if not cfg.get("profile_setup", False):
+        return "skipped - Settings.profile_setup is FALSE", "", ""
+    creds_ws, creds_hdr, creds_rows = accounts()
+    account = my_row(creds_rows)
+    if not account:
+        return "failed - Credentials row not found", "", ""
+    if norm_status(pick(account, "profile_status", "profile_setup_status")) in ("updated", "profilesaved"):
+        return "skipped - profile already updated in Credentials", "updated", ""
+    if "profile_status" not in creds_hdr:
+        creds_ws.update_cell(1, len(creds_hdr) + 1, "profile_status")
+        creds_hdr.append("profile_status")
+    profile_ws, profile_hdr, profile_rows = profile_sheet()
+    profile = select_profile(profile_rows, account["username"])
+    if not profile:
+        return "failed - no unassigned ProfileSetup row", "", ""
+    user, password = os.environ.get("BSKY_USER", ""), os.environ.get("BSKY_PASS") or account["password"]
+    name, bio = pick(profile, "full_name"), short_profile_bio(pick(profile, "bio_description"))
+    avatar, cover, remote_hint, desired = pick(profile, "avatar_file"), pick(profile, "cover_file"), pick(profile, "mega_account"), pick(profile, "username")
+    if not (name or bio or avatar or cover or desired):
+        return "skipped - ProfileSetup row has no data", "", ""
+    s = http("POST", "https://bsky.social/xrpc/com.atproto.server.createSession", {"identifier": user, "password": password})
     did, pds = s["did"], "https://bsky.social"
     for svc in (s.get("didDoc") or {}).get("service", []):
         if svc.get("id", "").endswith("#atproto_pds"):
@@ -1110,38 +1203,30 @@ def set_profile():
         record.setdefault("$type", "app.bsky.actor.profile")
     except RuntimeError as e:
         log(f"no existing profile record ({e}); creating one")
-    avatar_failed = False
-    if avatar:
-        try:
-            if avatar.lower().startswith(("http://", "https://")):
-                img = http("GET", avatar, raw=True)
-            else:
-                setup_rclone()
-                with tempfile.TemporaryDirectory() as td:
-                    avatar_remote = os.environ.get("MEGA_AVATAR_REMOTE", media_remotes()[0])
-                    path = mega_get(mega_find(avatar, os.environ.get("MEGA_AVATAR_DIR", ""), avatar_remote), os.path.join(td, "avatar"), avatar_remote)
-                    img = open(path, "rb").read()
-            img, mime = shrink(img)
-            up = http("POST", f"{pds}/xrpc/com.atproto.repo.uploadBlob", img, headers={**auth, "Content-Type": mime})
-            record["avatar"] = up["blob"]
-            log(f"avatar uploaded ({len(img)} bytes)")
-        except Exception as e:
-            log(f"avatar FAILED: {e}")
-            avatar_failed = True
-    if name:
-        record["displayName"] = name[:64]
-    if bio or link:
-        record["description"] = build_bio(bio, link)
-    if pronouns:
-        record["pronouns"] = pronouns[:20]
+    try:
+        av = upload_profile_image(avatar, remote_hint, pds, auth, "avatar")
+        cv = upload_profile_image(cover, remote_hint, pds, auth, "cover")
+        if av: record["avatar"] = av
+        if cv: record["banner"] = cv
+    except Exception as e:
+        return f"failed - profile image upload: {e}", "", ""
+    if name: record["displayName"] = name[:64]
+    if bio: record["description"] = bio[:256]
     body = {"repo": did, "collection": "app.bsky.actor.profile", "rkey": "self", "record": record}
-    if swap:
-        body["swapRecord"] = swap
+    if swap: body["swapRecord"] = swap
     try:
         http("POST", f"{pds}/xrpc/com.atproto.repo.putRecord", body, headers=auth)
     except RuntimeError as e:
-        return f"failed - save profile: {e}", ""
-    return ("profile saved - avatar failed", "") if avatar_failed else ("profile saved", "updated")
+        return f"failed - save profile: {e}", "", ""
+    final_handle = ""
+    if desired:
+        try:
+            final_handle = profile_handle(desired, pds, auth)
+        except RuntimeError as e:
+            return f"failed - profile saved but handle change failed: {e}", "", ""
+    profile_ws.update_cell(profile["_row"], profile_hdr.index("assigned_to") + 1, norm_user(user))
+    profile_ws.update_cell(profile["_row"], profile_hdr.index("status") + 1, "assigned")
+    return "profile saved" + (f" and handle changed to {final_handle}" if final_handle else ""), "updated", final_handle
 
 
 # ============================================================ finish / apply
