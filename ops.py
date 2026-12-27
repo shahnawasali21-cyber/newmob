@@ -1401,12 +1401,16 @@ def publish_and_pin_og_card(profile_ws, profile_hdr, profile, account, did, pds,
     # Reuse a post already created for this ProfileSetup row, so a pin retry
     # never creates a second post after a successful publish.
     if post_uri:
-        q = urllib.parse.urlencode({"uri": post_uri})
-        existing = http("GET", f"{pds}/xrpc/com.atproto.repo.getRecord?{q}", headers=auth)
+        post_rkey = post_uri.rstrip("/").rsplit("/", 1)[-1]
+        post_q = urllib.parse.urlencode({"repo": did, "collection": "app.bsky.feed.post", "rkey": post_rkey})
+        existing = http("GET", f"{pds}/xrpc/com.atproto.repo.getRecord?{post_q}", headers=auth)
         existing_record = existing.get("value") or {}
         post_cid = existing.get("cid") or post_cid
         if not post_cid:
             raise RuntimeError("saved OG post URI exists but its CID could not be recovered")
+        saved_embed = (existing_record.get("embed") or {}).get("external") or {}
+        if saved_embed.get("uri") != link or saved_embed.get("thumb") != avatar:
+            raise RuntimeError("saved OG-card post does not match this profile's link/avatar; refusing to pin it")
         log(f"reusing previously published OG-card post {post_uri}")
     else:
         record = {
@@ -1433,11 +1437,15 @@ def publish_and_pin_og_card(profile_ws, profile_hdr, profile, account, did, pds,
         retry(profile_ws.update_cell, profile["_row"], uri_col, post_uri)
         retry(profile_ws.update_cell, profile["_row"], cid_col, post_cid)
         profile["og_post_uri"], profile["og_post_cid"] = post_uri, post_cid
-        q = urllib.parse.urlencode({"uri": post_uri})
-        existing = http("GET", f"{pds}/xrpc.com.atproto.repo.getRecord?{q}", headers=auth) if False else http(
-            "GET", f"{pds}/xrpc/com.atproto.repo.getRecord?{q}", headers=auth)
+        post_rkey = post_uri.rstrip("/").rsplit("/", 1)[-1]
+        post_q = urllib.parse.urlencode({"repo": did, "collection": "app.bsky.feed.post", "rkey": post_rkey})
+        existing = http("GET", f"{pds}/xrpc/com.atproto.repo.getRecord?{post_q}", headers=auth)
         if existing.get("cid") != post_cid:
             raise RuntimeError("OG-card post was created but its record could not be verified")
+        saved_post = existing.get("value") or {}
+        saved_embed = (saved_post.get("embed") or {}).get("external") or {}
+        if saved_embed.get("uri") != link or saved_embed.get("thumb") != avatar:
+            raise RuntimeError("OG-card post verification failed: destination URL or avatar thumbnail mismatch")
         log(f"published OG-card post {post_uri}")
 
     # Pin the exact post by updating the actor profile's pinnedPost strong ref.
