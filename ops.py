@@ -1297,6 +1297,11 @@ def set_profile():
         http("POST", f"{pds}/xrpc/com.atproto.repo.putRecord", body, headers=auth)
     except RuntimeError as e:
         return f"failed - save profile: {e}", "", ""
+    # Reserve this ProfileSetup row as soon as its bio/name/images record is saved.
+    # Even if an image or handle step fails, retries for this account reuse this row;
+    # another account must never inherit the same profile data.
+    profile_ws.update_cell(profile["_row"], profile_hdr.index("assigned_to") + 1, norm_user(user))
+    profile_ws.update_cell(profile["_row"], profile_hdr.index("status") + 1, "assigned")
     final_handle = ""
     if image_errors:
         return "failed - profile saved with image error(s): " + "; ".join(image_errors), "", ""
@@ -1308,8 +1313,8 @@ def set_profile():
             final_handle = profile_handle(desired, pds, auth)
         except RuntimeError as e:
             return f"failed - profile saved but handle change failed: {e}", "", ""
-    profile_ws.update_cell(profile["_row"], profile_hdr.index("assigned_to") + 1, norm_user(final_handle or user))
-    profile_ws.update_cell(profile["_row"], profile_hdr.index("status") + 1, "assigned")
+    if final_handle:
+        profile_ws.update_cell(profile["_row"], profile_hdr.index("assigned_to") + 1, norm_user(final_handle))
     return "profile saved" + (f" and handle changed to {final_handle}" if final_handle else ""), "updated", final_handle
 
 
