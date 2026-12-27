@@ -1415,8 +1415,22 @@ def set_profile():
     if swap: body["swapRecord"] = swap
     try:
         http("POST", f"{pds}/xrpc/com.atproto.repo.putRecord", body, headers=auth)
+        # Read the profile record back from the PDS; never report success based
+        # only on a successful write response.
+        verify_q = urllib.parse.urlencode({"repo": did, "collection": "app.bsky.actor.profile", "rkey": "self"})
+        verified = http("GET", f"{pds}/xrpc/com.atproto.repo.getRecord?{verify_q}", headers=auth)["value"]
+        expected = {"displayName": (name[:64] if name else None),
+                    "description": (bio[:256] if bio else None)}
+        for field, value in expected.items():
+            if value is not None and verified.get(field) != value:
+                raise RuntimeError(f"profile verification mismatch for {field}")
+        if avatar and not verified.get("avatar"):
+            raise RuntimeError("profile verification failed: avatar blob is missing")
+        if cover and not verified.get("banner"):
+            raise RuntimeError("profile verification failed: cover blob is missing")
     except RuntimeError as e:
-        return f"failed - save profile: {e}", "", ""
+        mark_profile_row(profile_ws, profile_hdr, profile, user, "retry")
+        return f"failed - save/verify profile: {e}", "", ""
     final_handle = ""
     if image_errors:
         mark_profile_row(profile_ws, profile_hdr, profile, user, "retry")
@@ -1430,10 +1444,27 @@ def set_profile():
         except RuntimeError as e:
             mark_profile_row(profile_ws, profile_hdr, profile, user, "retry")
             return f"failed - profile saved but handle change failed: {e}", "", ""
-    # Ownership remains the original Credentials username; changing it to the new
-    # handle would orphan the reservation if the Credentials-sheet update later fails.
-    mark_profile_row(profile_ws, profile_hdr, profile, user, "updated", aliases=[final_handle] if final_handle else [])
+    # Keep the ProfileSetup row in_progress until the Mega1 backup has been
+    # uploaded and size-verified by cmd_finish. This makes retries safe if the
+    # profile write succeeds but backup storage or the workflow is interrupted.
     return "profile saved" + (f" and handle changed to {final_handle}" if final_handle else ""), "updated", final_handle
+
+
+def complete_profile_row(final_handle=""):
+    """Mark the reserved ProfileSetup row complete only after Mega1 verification."""
+    _, _, credential_rows = accounts()
+    account = my_row(credential_rows)
+    if not account:
+        raise RuntimeError("Credentials row disappeared before profile completion")
+    profile_ws, profile_hdr, profile_rows = profile_sheet()
+    profile = select_profile(profile_rows, account["username"])
+    if not profile:
+        raise RuntimeError(f"reserved ProfileSetup row not found for {account['username']}")
+    if final_handle and account_key(final_handle) != account_key(account["username"]):
+        mark_profile_row(profile_ws, profile_hdr, profile, account["username"], "updated", aliases=[final_handle])
+    else:
+        mark_profile_row(profile_ws, profile_hdr, profile, account["username"], "updated")
+    log(f"ProfileSetup row {profile['_row']} marked updated after verified Mega1 backup")
 
 
 # ============================================================ finish / apply
@@ -1490,7 +1521,13 @@ def cmd_finish(a):
             backup_error = upload_backup()
             if backup_error:
                 profile_mark = ""
-                log("profile updated but backup upload failed: " + backup_error)
+                log("profile saved but Mega1 backup verification failed: " + backup_error)
+            else:
+                try:
+                    complete_profile_row(final_handle)
+                except Exception as e:
+                    profile_mark = ""
+                    log(f"profile saved and backup verified, but ProfileSetup completion failed: {e}")
         else:
             log("profile was not marked updated; existing Mega backup was left unchanged")
         return write_result("logged in", profile_mark)
