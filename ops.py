@@ -1374,12 +1374,15 @@ def cmd_finish(a):
     final = status or "failed - emulator error"
     profile_mark = ""
     if status == "logged in":
-        try:
-            p, profile_mark, final_handle = set_profile()
-            if final_handle:
-                env_set("BSKY_FINAL_USER", final_handle)
-        except Exception as e:
-            p, profile_mark = f"failed - {type(e).__name__}: {e}", ""
+        if os.environ.get("SKIP_PROFILE_SETUP", "").strip().lower() in ("1", "true", "yes"):
+            p, profile_mark = "skipped - profile setup is handled by the profile-only workflow", ""
+        else:
+            try:
+                p, profile_mark, final_handle = set_profile()
+                if final_handle:
+                    env_set("BSKY_FINAL_USER", final_handle)
+            except Exception as e:
+                p, profile_mark = f"failed - {type(e).__name__}: {e}", ""
         write_text(f"{SHOTS}/profile_status.txt", p)
         log("profile: " + p)
         final = upload_backup() or final
