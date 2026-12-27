@@ -318,7 +318,6 @@ def mega_put(local, remote_path, retries=3, remote_name=None):
 
 
 def backup_name():
-    safe = re.sub(r"[^A-Za-z0-9._@-]", "_", os.environ.get("BSKY_USER", ""))
     safe = re.sub(r"[^A-Za-z0-9._@-]", "_", os.environ.get("BSKY_FINAL_USER") or os.environ.get("BSKY_USER", ""))
     return f"{os.environ.get('CHOICE', '')} - {safe}.session.tar.zst"
 
@@ -1044,7 +1043,7 @@ def http(method, url, body=None, headers=None, raw=False):
         raise RuntimeError(f"{err.get('error', 'HTTP')} {e.code}: {err.get('message', '')}".strip())
 
 
-def shrink(img):
+def shrink(img, square=True):
     mime = "image/jpeg" if img[:3] == b"\xff\xd8\xff" else "image/png" if img[:8] == b"\x89PNG\r\n\x1a\n" else None
     if mime and len(img) <= MAX_BLOB:
         return img, mime
@@ -1053,12 +1052,18 @@ def shrink(img):
     except ImportError:
         raise RuntimeError("avatar/cover too large or unsupported and Pillow is not installed")
     im = Image.open(io.BytesIO(img)).convert("RGB")
-    side = min(im.size)
-    l, t = (im.width - side) // 2, (im.height - side) // 2
-    im = im.crop((l, t, l + side, t + side))
-    for size, q in ((1000, 90), (800, 85), (640, 80), (512, 75), (400, 70)):
+    if square:
+        side = min(im.size)
+        l, t = (im.width - side) // 2, (im.height - side) // 2
+        im = im.crop((l, t, l + side, t + side))
+    for size, q in ((1500, 90), (1200, 85), (1000, 80), (800, 75), (640, 70), (512, 65), (400, 60)):
         out = io.BytesIO()
-        im.resize((min(size, side),) * 2).save(out, "JPEG", quality=q)
+        if square:
+            dims = (min(size, im.width),) * 2
+        else:
+            scale = min(1.0, size / max(im.size))
+            dims = (max(1, int(im.width * scale)), max(1, int(im.height * scale)))
+        im.resize(dims).save(out, "JPEG", quality=q)
         if out.tell() <= MAX_BLOB:
             return out.getvalue(), "image/jpeg"
     raise RuntimeError("could not shrink profile image under 1 MB")
@@ -1141,7 +1146,7 @@ def upload_profile_image(file_path, remote_hint, pds, auth, label):
                     last = e
             else:
                 raise RuntimeError(f"could not locate profile image '{file_path}' on media remotes: {last}")
-    img, mime = shrink(img)
+    img, mime = shrink(img, square=(label == "avatar"))
     up = http("POST", f"{pds}/xrpc/com.atproto.repo.uploadBlob", img, headers={**auth, "Content-Type": mime})
     log(f"{label} uploaded ({len(img)} bytes)")
     return up["blob"]
