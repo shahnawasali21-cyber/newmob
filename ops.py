@@ -1379,6 +1379,21 @@ def _og_hashtags(account, limit=180):
     return " ".join(out)
 
 
+def _bluesky_hashtag_facets(text):
+    """Build AT Protocol hashtag facets using UTF-8 byte offsets."""
+    facets = []
+    for match in re.finditer(r"(?<![\w])#([\w]+)", text, flags=re.UNICODE):
+        tag = match.group(1)
+        start = len(text[:match.start()].encode("utf-8"))
+        end = start + len(match.group(0).encode("utf-8"))
+        facets.append({
+            "$type": "app.bsky.richtext.facet",
+            "index": {"byteStart": start, "byteEnd": end},
+            "features": [{"$type": "app.bsky.richtext.facet#tag", "tag": tag}],
+        })
+    return facets
+
+
 def publish_and_pin_og_card(profile_ws, profile_hdr, profile, account, did, pds, auth, verified_profile):
     """Publish an avatar-thumbnail external card, pin that exact post, and verify both."""
     link = pick(account, "bio_link", "website", "link").strip()
@@ -1397,6 +1412,7 @@ def publish_and_pin_og_card(profile_ws, profile_hdr, profile, account, did, pds,
     caption = _og_caption(bio)
     hashtags = _og_hashtags(account)
     post_text = caption + ("\n\n" + hashtags if hashtags else "")
+    post_facets = _bluesky_hashtag_facets(post_text)
     if len(post_text) > 300:
         raise RuntimeError("OG card post text exceeds Bluesky's 300-character limit")
 
@@ -1418,11 +1434,28 @@ def publish_and_pin_og_card(profile_ws, profile_hdr, profile, account, did, pds,
         saved_embed = (existing_record.get("embed") or {}).get("external") or {}
         if saved_embed.get("uri") != link or saved_embed.get("thumb") != avatar:
             raise RuntimeError("saved OG-card post does not match this profile's link/avatar; refusing to pin it")
+        # Repair older saved posts that have visible #words but no clickable facets.
+        if existing_record.get("text") == post_text and existing_record.get("facets") != post_facets:
+            existing_record["facets"] = post_facets
+            repair = {"repo": did, "collection": "app.bsky.feed.post", "rkey": post_rkey,
+                      "record": existing_record}
+            if existing.get("cid"):
+                repair["swapRecord"] = existing["cid"]
+            http("POST", f"{pds}/xrpc/com.atproto.repo.putRecord", repair, headers=auth)
+            existing = http("GET", f"{pds}/xrpc/com.atproto.repo.getRecord?{post_q}", headers=auth)
+            existing_record = existing.get("value") or {}
+            if existing_record.get("facets") != post_facets:
+                raise RuntimeError("saved OG-card hashtag facets could not be repaired")
+            post_cid = existing.get("cid") or post_cid
+            retry(profile_ws.update_cell, profile["_row"], cid_col, post_cid)
+            profile["og_post_cid"] = post_cid
+            log("repaired clickable hashtag facets on the existing OG-card post")
         log(f"reusing previously published OG-card post {post_uri}")
     else:
         record = {
             "$type": "app.bsky.feed.post",
             "text": post_text,
+            "facets": post_facets,
             "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
             "embed": {
                 "$type": "app.bsky.embed.external",
