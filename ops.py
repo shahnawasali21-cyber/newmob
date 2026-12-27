@@ -412,8 +412,18 @@ def reserve_profile_rows(rows_to_run, credential_rows):
 def cmd_pending(a):
     try:
         rows, out, skipped = _select_rows(a)
+        reserve_rows = []
         if a.mode == "profile":
-            reserve_profile_rows(out, rows)
+            reserve_rows = out
+        elif a.mode == "pending" and load_settings().get("profile_setup", False):
+            by_row = {r["_row"]: r for r in rows}
+            reserve_rows = [
+                n for n in out
+                if norm_status(pick(by_row.get(n, {}), "profile_status", "profile_setup_status"))
+                   not in ("updated", "profilesaved")
+            ]
+        if reserve_rows:
+            reserve_profile_rows(reserve_rows, rows)
     except Exception as e:
         log(f"pending failed: {type(e).__name__}: {e}")
         gh_output("rows", "[]")
