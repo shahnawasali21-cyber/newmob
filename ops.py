@@ -1134,8 +1134,18 @@ def upload_profile_image(file_path, remote_hint, pds, auth, label):
         setup_rclone()
         with tempfile.TemporaryDirectory() as td:
             remotes = media_remotes()
-            if remote_hint in remotes:
-                remotes = [remote_hint] + [x for x in remotes if x != remote_hint]
+            hint_remote = remote_hint if remote_hint in remotes else ""
+            if remote_hint and not hint_remote:
+                # ProfileSetup mega_account may be the Mega login email stored in
+                # a remote's rclone config; resolve it to the actual remote name.
+                for block in re.finditer(r"(?ms)^\\[(.+?)\\]\\s*\\n(.*?)(?=^\\[|\\Z)", read_text(RCLONE_CONF)):
+                    remote_name, body = block.group(1), block.group(2)
+                    remote_user = re.search(r"(?im)^\\s*user\\s*=\\s*(.*?)\\s*$", body)
+                    if remote_name in remotes and remote_user and remote_user.group(1).strip().lower() == remote_hint.lower():
+                        hint_remote = remote_name
+                        break
+            if hint_remote:
+                remotes = [hint_remote] + [x for x in remotes if x != hint_remote]
             last = None
             for rem in remotes:
                 try:
