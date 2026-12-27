@@ -378,9 +378,42 @@ def _select_rows(a):
     return rows, out, skipped
 
 
+def reserve_profile_rows(rows_to_run, credential_rows):
+    """Reserve distinct ProfileSetup rows before parallel jobs start."""
+    if not rows_to_run:
+        return
+    profile_ws, profile_hdr, profile_rows = profile_sheet()
+    by_row = {r["_row"]: r for r in credential_rows}
+    reserved = []
+    for credential_row in rows_to_run:
+        account = by_row.get(int(credential_row))
+        if not account:
+            raise RuntimeError(f"Credentials row {credential_row} disappeared during profile reservation")
+        profile = select_profile(profile_rows, account["username"])
+        if not profile:
+            raise RuntimeError(
+                f"No unclaimed ProfileSetup row is available for {account['username']} "
+                f"(Credentials row {credential_row}); refusing to start a partial parallel batch"
+            )
+        owner = account_key(profile.get("assigned_to", ""))
+        user_key = account_key(account["username"])
+        if owner and owner != user_key:
+            raise RuntimeError(
+                f"ProfileSetup row {profile['_row']} is already owned by '{profile.get('assigned_to')}'"
+            )
+        if not owner:
+            # This write happens serially in the prepare job, before the matrix fans out.
+            mark_profile_row(profile_ws, profile_hdr, profile, account["username"], "reserved")
+        reserved.append((credential_row, profile["_row"], account["username"]))
+    log("reserved unique ProfileSetup rows before parallel start: " +
+        ", ".join(f"Credentials {cr}->ProfileSetup {pr} ({user})" for cr, pr, user in reserved))
+
+
 def cmd_pending(a):
     try:
         rows, out, skipped = _select_rows(a)
+        if a.mode == "profile":
+            reserve_profile_rows(out, rows)
     except Exception as e:
         log(f"pending failed: {type(e).__name__}: {e}")
         gh_output("rows", "[]")
