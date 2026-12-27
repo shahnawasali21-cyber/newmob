@@ -1,4 +1,4 @@
-name: Bluesky - Update profiles via API (keep existing sessions)
+name: Bluesky - Update profiles + publish and pin OG cards (API; keep existing sessions)
 
 on:
   workflow_dispatch:
@@ -62,7 +62,7 @@ jobs:
       - name: Restore existing session archive from Mega1 (API profile update; no emulator needed)
         id: session
         run: python3 ops.py fetch --session --session-only
-      - name: Update Bluesky profile through AT Protocol API, then verify and upload session archive to Mega1
+      - name: Update profile, publish and pin verified OG card, then upload session archive to Mega1
         if: steps.session.outcome == 'success' && steps.session.outputs.exists == 'true'
         env:
           BACKUP_EXISTS: "true"
