@@ -1,0 +1,91 @@
+name: Bluesky - Update profiles only (keep existing sessions)
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Max logged-in accounts to update (0 = all needing profile setup)"
+        default: "0"
+      accounts_per_job:
+        description: "Maximum parallel account jobs"
+        default: "5"
+
+permissions:
+  contents: read
+
+env:
+  MEGA_BACKUP_REMOTE: mega1
+  MEGA_BACKUP_DIR: blueskybackup
+  GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
+  SHEET_ID: ${{ secrets.SHEET_ID || '1x1NvDQnEnbG-UIuMoPJg0wV4eeZgV1OqhZyWSs9mM' }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      rows: ${{ steps.p.outputs.rows }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select logged-in accounts that still need profile setup
+        id: p
+        env:
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          pip install -q gspread google-auth
+          python3 ops.py pending --mode profile --limit "${LIMIT:-0}"
+
+  update-profile:
+    needs: prepare
+    if: needs.prepare.outputs.rows != '[]' && needs.prepare.outputs.rows != ''
+    name: Update profile for sheet row ${{ matrix.row }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.accounts_per_job || '5') }}
+      matrix:
+        row: ${{ fromJSON(needs.prepare.outputs.rows) }}
+    env:
+      ROW: ${{ matrix.row }}
+      RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install rclone and Python dependencies
+        run: |
+          curl -fsSL https://rclone.org/install.sh | sudo bash > /dev/null
+          pip install -q gspread google-auth pillow
+      - name: Load account details
+        run: python3 ops.py row "$ROW" --restore
+      - name: Restore existing session archive from Mega (no Android emulator)
+        id: session
+        run: python3 ops.py fetch --session --session-only
+      - name: Apply ProfileSetup data and upload refreshed session archive
+        if: steps.session.outcome == 'success'
+        env:
+          BACKUP_EXISTS: "true"
+        run: python3 ops.py finish profile
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.row }}
+          path: results/
+          if-no-files-found: ignore
+          retention-days: 1
+
+  update-sheet:
+    needs: [prepare, update-profile]
+    if: always() && needs.prepare.outputs.rows != '[]' && needs.prepare.outputs.rows != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+      - name: Write profile status back to Credentials
+        run: |
+          pip install -q gspread google-auth
+          python3 ops.py apply results
