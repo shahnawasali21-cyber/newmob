@@ -1404,7 +1404,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     s = p.add_subparsers(dest="cmd", required=True)
     x = s.add_parser("pending"); x.set_defaults(f=cmd_pending)
-    x.add_argument("--mode", default="pending", choices=["pending", "loggedin"])
+    x.add_argument("--mode", default="pending", choices=["pending", "loggedin", "profile"])
     x.add_argument("--limit", type=lambda v: int(v) if str(v).strip().isdigit() else 0, default=0)
     x.add_argument("--include-blocked", action="store_true")
     x = s.add_parser("groups"); x.set_defaults(f=cmd_groups)
