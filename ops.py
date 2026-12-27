@@ -1148,16 +1148,40 @@ def profile_sheet():
 
 
 def select_profile(profile_rows, account_user):
+    """Find this account's permanently reserved profile, or one genuinely unclaimed row."""
     user = account_key(account_user)
-    assigned = next((r for r in profile_rows if account_key(r.get("assigned_to")) == user
-                     and norm_status(r.get("status")) == "assigned"), None)
+    assigned = [r for r in profile_rows if account_key(r.get("assigned_to")) == user]
+    if len(assigned) > 1:
+        rows = [r["_row"] for r in assigned]
+        raise RuntimeError(f"account '{account_user}' owns multiple ProfileSetup rows {rows}; refusing ambiguous profile data")
     if assigned:
-        return assigned
-    exact = next((r for r in profile_rows if account_key(r.get("username")) == user
-                  and not r.get("status") and not r.get("assigned_to")), None)
-    # Keep sequential fallback for intentionally generic profile rows. The profile-update
-    # workflow runs one account at a time so two accounts cannot claim the same row.
-    return exact or next((r for r in profile_rows if not r.get("status") and not r.get("assigned_to")), None)
+        return assigned[0]
+
+    # Never take a row already owned by another account, regardless of its status label.
+    exact = [r for r in profile_rows if account_key(r.get("username")) == user
+             and not r.get("assigned_to") and not r.get("status")]
+    if len(exact) > 1:
+        rows = [r["_row"] for r in exact]
+        raise RuntimeError(f"multiple unclaimed exact-match ProfileSetup rows for '{account_user}': {rows}")
+    if exact:
+        return exact[0]
+
+    return next((r for r in profile_rows if not r.get("status") and not r.get("assigned_to")), None)
+
+
+def mark_profile_row(profile_ws, profile_hdr, profile, account_user, status):
+    """Persist ownership and lifecycle state together in one Sheets batch request."""
+    import gspread
+    row = profile["_row"]
+    owner_col = profile_hdr.index("assigned_to") + 1
+    status_col = profile_hdr.index("status") + 1
+    updates = [
+        {"range": gspread.utils.rowcol_to_a1(row, owner_col), "values": [[norm_user(account_user)]]},
+        {"range": gspread.utils.rowcol_to_a1(row, status_col), "values": [[status]]},
+    ]
+    retry(profile_ws.batch_update, updates, value_input_option="RAW")
+    profile["assigned_to"] = norm_user(account_user)
+    profile["status"] = status
 
 
 def short_profile_bio(raw, limit=256):
@@ -1261,6 +1285,13 @@ def set_profile():
     avatar, cover, remote_hint, desired = pick(profile, "avatar_file"), pick(profile, "cover_file"), pick(profile, "mega_account"), pick(profile, "username")
     if not (name or bio or avatar or cover or desired):
         return "skipped - ProfileSetup row has no data", "", ""
+    # Claim the row before any network/API/image work. Retries for this account
+    # always recover this exact row; another account can only take an unclaimed row.
+    # Keep the original Credentials username as the stable owner even if the handle changes.
+    try:
+        mark_profile_row(profile_ws, profile_hdr, profile, user, "in_progress")
+    except Exception as e:
+        return f"failed - could not reserve ProfileSetup row {profile['_row']}: {e}", "", ""
     s = http("POST", "https://bsky.social/xrpc/com.atproto.server.createSession", {"identifier": user, "password": password})
     did, pds = s["did"], "https://bsky.social"
     for svc in (s.get("didDoc") or {}).get("service", []):
@@ -1297,13 +1328,9 @@ def set_profile():
         http("POST", f"{pds}/xrpc/com.atproto.repo.putRecord", body, headers=auth)
     except RuntimeError as e:
         return f"failed - save profile: {e}", "", ""
-    # Reserve this ProfileSetup row as soon as its bio/name/images record is saved.
-    # Even if an image or handle step fails, retries for this account reuse this row;
-    # another account must never inherit the same profile data.
-    profile_ws.update_cell(profile["_row"], profile_hdr.index("assigned_to") + 1, norm_user(user))
-    profile_ws.update_cell(profile["_row"], profile_hdr.index("status") + 1, "assigned")
     final_handle = ""
     if image_errors:
+        mark_profile_row(profile_ws, profile_hdr, profile, user, "retry")
         return "failed - profile saved with image error(s): " + "; ".join(image_errors), "", ""
     current_handle = s.get("handle", "")
     # Updating a handle to the account's existing handle can be reported as "taken";
@@ -1312,9 +1339,11 @@ def set_profile():
         try:
             final_handle = profile_handle(desired, pds, auth)
         except RuntimeError as e:
+            mark_profile_row(profile_ws, profile_hdr, profile, user, "retry")
             return f"failed - profile saved but handle change failed: {e}", "", ""
-    if final_handle:
-        profile_ws.update_cell(profile["_row"], profile_hdr.index("assigned_to") + 1, norm_user(final_handle))
+    # Ownership remains the original Credentials username; changing it to the new
+    # handle would orphan the reservation if the Credentials-sheet update later fails.
+    mark_profile_row(profile_ws, profile_hdr, profile, user, "updated")
     return "profile saved" + (f" and handle changed to {final_handle}" if final_handle else ""), "updated", final_handle
 
 
