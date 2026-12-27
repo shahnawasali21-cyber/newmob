@@ -1535,7 +1535,18 @@ def set_profile():
         return "skipped - profile and OG card already updated", "updated", ""
     user, password = os.environ.get("BSKY_USER", ""), os.environ.get("BSKY_PASS") or account["password"]
     name, bio = pick(profile, "full_name"), short_profile_bio(pick(profile, "bio_description"))
-    avatar, cover, remote_hint, desired = pick(profile, "avatar_file"), pick(profile, "cover_file"), pick(profile, "mega_account"), pick(profile, "username")
+    avatar, cover, remote_hint = pick(profile, "avatar_file"), pick(profile, "cover_file"), pick(profile, "mega_account")
+    # Credentials.username is the canonical account handle used to restore this
+    # session. ProfileSetup.username can be stale/shortened (e.g. "paopao95")
+    # while the logged-in account is "paopao952.bsky.social". Never change the
+    # account to a different handle because of an outdated ProfileSetup cell.
+    desired = norm_user(account.get("username") or user)
+    if "username" in profile_hdr and desired and norm_user(profile.get("username")) != desired:
+        import gspread
+        username_col = profile_hdr.index("username") + 1
+        retry(profile_ws.update_cell, profile["_row"], username_col, desired)
+        profile["username"] = desired
+        log(f"ProfileSetup username synchronized to Credentials.username: {desired}")
     if not (name or bio or avatar or cover or desired):
         return "skipped - ProfileSetup row has no data", "", ""
     # Claim the row before any network/API/image work. Retries for this account
