@@ -420,7 +420,13 @@ def reserve_profile_rows(rows_to_run, credential_rows):
                 f"ProfileSetup row {profile['_row']} is owned by '{profile.get('assigned_to')}', "
                 f"not '{account['username']}'. Refusing to update another account's profile."
             )
-        planned.append((credential_row, profile, account["username"], not owner_keys))
+        needs_claim = not owner_keys
+        planned.append((credential_row, profile, account["username"], needs_claim))
+        if needs_claim:
+            # Simulate the reservation in memory so the next account selects a
+            # different unclaimed row during phase 1; no Sheet write yet.
+            profile["assigned_to"] = norm_user(account["username"])
+            profile["status"] = "reserved"
 
     # Phase 2: all identities are unique; now reserve rows serially before matrix fan-out.
     for credential_row, profile, username, needs_claim in planned:
