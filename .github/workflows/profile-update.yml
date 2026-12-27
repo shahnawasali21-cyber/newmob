@@ -45,7 +45,7 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 3
       matrix:
         row: ${{ fromJSON(needs.prepare.outputs.rows) }}
     env:
