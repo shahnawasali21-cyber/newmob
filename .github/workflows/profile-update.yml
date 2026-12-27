@@ -6,9 +6,6 @@ on:
       limit:
         description: "Max logged-in accounts to update (0 = all needing profile setup)"
         default: "0"
-      accounts_per_job:
-        description: "Maximum parallel account jobs"
-        default: "5"
 
 permissions:
   contents: read
