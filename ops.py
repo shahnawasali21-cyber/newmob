@@ -338,6 +338,9 @@ def _select_rows(a):
         if a.mode == "loggedin":
             if done:
                 out.append(r["_row"])
+        elif a.mode == "profile":
+            if done and norm_status(pick(r, "profile_status", "profile_setup_status")) not in ("updated", "profilesaved"):
+                out.append(r["_row"])
         elif not done:
             if is_blocked(r) and not a.include_blocked:
                 skipped += 1
@@ -452,6 +455,10 @@ def cmd_fetch(a):
             return
         gh_output("exists", "true")
         mega_get(f"{BACKUP_DIR}/{name}", SESSION, backup_remote)
+    if getattr(a, "session_only", False):
+        if not a.session:
+            die("--session-only requires --session")
+        return
     # APK archives are sometimes stored on a different Mega account/remote than
     # session backups. Search the configured remotes in order instead of failing
     # immediately on mega1 when the archive is actually on mega2+.
@@ -1239,13 +1246,20 @@ def set_profile():
         record.setdefault("$type", "app.bsky.actor.profile")
     except RuntimeError as e:
         log(f"no existing profile record ({e}); creating one")
-    try:
-        av = upload_profile_image(avatar, remote_hint, pds, auth, "avatar")
-        cv = upload_profile_image(cover, remote_hint, pds, auth, "cover")
-        if av: record["avatar"] = av
-        if cv: record["banner"] = cv
-    except Exception as e:
-        return f"failed - profile image upload: {e}", "", ""
+    image_errors = []
+    # Try each image independently so one missing file does not block the other.
+    if avatar:
+        try:
+            av = upload_profile_image(avatar, remote_hint, pds, auth, "avatar")
+            if av: record["avatar"] = av
+        except Exception as e:
+            image_errors.append(f"avatar: {e}")
+    if cover:
+        try:
+            cv = upload_profile_image(cover, remote_hint, pds, auth, "cover")
+            if cv: record["banner"] = cv
+        except Exception as e:
+            image_errors.append(f"cover: {e}")
     if name: record["displayName"] = name[:64]
     if bio: record["description"] = bio[:256]
     body = {"repo": did, "collection": "app.bsky.actor.profile", "rkey": "self", "record": record}
@@ -1255,6 +1269,8 @@ def set_profile():
     except RuntimeError as e:
         return f"failed - save profile: {e}", "", ""
     final_handle = ""
+    if image_errors:
+        return "failed - profile saved with image error(s): " + "; ".join(image_errors), "", ""
     if desired:
         try:
             final_handle = profile_handle(desired, pds, auth)
@@ -1304,6 +1320,25 @@ def cmd_finish(a):
         if not status:
             return log("emulator/infrastructure problem - leaving this row unchanged")
         return write_result(status)
+    if a.mode == "profile":
+        if os.environ.get("BACKUP_EXISTS") == "false":
+            return write_result("logged in", "")
+        try:
+            profile_result, profile_mark, final_handle = set_profile()
+        except Exception as e:
+            profile_result, profile_mark, final_handle = f"failed - {type(e).__name__}: {e}", "", ""
+        write_text(f"{SHOTS}/profile_status.txt", profile_result)
+        log("profile-only: " + profile_result)
+        if final_handle:
+            env_set("BSKY_FINAL_USER", final_handle)
+        if profile_mark == "updated":
+            backup_error = upload_backup()
+            if backup_error:
+                profile_mark = ""
+                log("profile updated but backup upload failed: " + backup_error)
+        else:
+            log("profile was not marked updated; existing Mega backup was left unchanged")
+        return write_result("logged in", profile_mark)
     final = status or "failed - emulator error"
     profile_mark = ""
     if status == "logged in":
@@ -1382,10 +1417,10 @@ def main():
     x = s.add_parser("row-env"); x.set_defaults(f=cmd_row_env)
     x.add_argument("row", type=int); x.add_argument("--device", default="random")
     x.add_argument("--restore", action="store_true"); x.add_argument("--out", required=True)
-    x = s.add_parser("fetch"); x.set_defaults(f=cmd_fetch); x.add_argument("--session", action="store_true")
+    x = s.add_parser("fetch"); x.set_defaults(f=cmd_fetch); x.add_argument("--session", action="store_true"); x.add_argument("--session-only", action="store_true")
     s.add_parser("plan").set_defaults(f=cmd_plan)
     s.add_parser("patch-avd").set_defaults(f=cmd_patch_avd)
-    x = s.add_parser("finish"); x.set_defaults(f=cmd_finish); x.add_argument("mode", choices=["login", "restore"])
+    x = s.add_parser("finish"); x.set_defaults(f=cmd_finish); x.add_argument("mode", choices=["login", "restore", "profile"])
     x = s.add_parser("apply"); x.set_defaults(f=cmd_apply); x.add_argument("dir", nargs="?", default="results")
     a = p.parse_args()
     a.f(a)
