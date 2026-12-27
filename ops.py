@@ -379,34 +379,55 @@ def _select_rows(a):
 
 
 def reserve_profile_rows(rows_to_run, credential_rows):
-    """Reserve distinct ProfileSetup rows before parallel jobs start."""
+    """Validate a one-to-one account/profile mapping, then reserve it before jobs start."""
     if not rows_to_run:
         return
     profile_ws, profile_hdr, profile_rows = profile_sheet()
     by_row = {r["_row"]: r for r in credential_rows}
-    reserved = []
+    planned, seen_profile_rows, seen_accounts = [], {}, set()
+
+    # Phase 1: resolve and validate the entire batch without writing anything.
     for credential_row in rows_to_run:
         account = by_row.get(int(credential_row))
         if not account:
             raise RuntimeError(f"Credentials row {credential_row} disappeared during profile reservation")
+        user_key = account_key(account["username"])
+        if user_key in seen_accounts:
+            raise RuntimeError(
+                f"Duplicate account identity '{account['username']}' appears more than once in the batch"
+            )
+        seen_accounts.add(user_key)
         profile = select_profile(profile_rows, account["username"])
         if not profile:
             raise RuntimeError(
                 f"No unclaimed ProfileSetup row is available for {account['username']} "
-                f"(Credentials row {credential_row}); refusing to start a partial parallel batch"
+                f"(Credentials row {credential_row}); refusing to start the batch"
             )
-        owner = account_key(profile.get("assigned_to", ""))
-        user_key = account_key(account["username"])
-        if owner and owner != user_key:
+        previous = seen_profile_rows.get(profile["_row"])
+        if previous:
             raise RuntimeError(
-                f"ProfileSetup row {profile['_row']} is already owned by '{profile.get('assigned_to')}'"
+                f"DUPLICATE PROFILE MATCH: Credentials rows {previous[0]} ({previous[1]}) and "
+                f"{credential_row} ({account['username']}) both resolve to ProfileSetup row "
+                f"{profile['_row']}. No rows were reserved and no update jobs should start. "
+                "Resolve the duplicate account/alias mapping in Credentials or ProfileSetup first."
             )
-        if not owner:
-            # This write happens serially in the prepare job, before the matrix fans out.
-            mark_profile_row(profile_ws, profile_hdr, profile, account["username"], "reserved")
-        reserved.append((credential_row, profile["_row"], account["username"]))
-    log("reserved unique ProfileSetup rows before parallel start: " +
-        ", ".join(f"Credentials {cr}->ProfileSetup {pr} ({user})" for cr, pr, user in reserved))
+        seen_profile_rows[profile["_row"]] = (credential_row, account["username"])
+        owner = account_key(profile.get("assigned_to", ""))
+        if owner and owner != user_key:
+            # select_profile may also match an alias; only the permanent owner may update it.
+            raise RuntimeError(
+                f"ProfileSetup row {profile['_row']} is owned by '{profile.get('assigned_to')}', "
+                f"not '{account['username']}'. Refusing to update another account's profile."
+            )
+        planned.append((credential_row, profile, account["username"], not owner))
+
+    # Phase 2: all identities are unique; now reserve rows serially before matrix fan-out.
+    for credential_row, profile, username, needs_claim in planned:
+        if needs_claim:
+            mark_profile_row(profile_ws, profile_hdr, profile, username, "reserved")
+    log("validated and reserved one-to-one profile assignments: " +
+        ", ".join(f"Credentials {cr}->ProfileSetup {p['_row']} ({user})"
+                  for cr, p, user, _ in planned))
 
 
 def cmd_pending(a):
@@ -1336,6 +1357,11 @@ def set_profile():
     profile = select_profile(profile_rows, account["username"])
     if not profile:
         return "failed - no unassigned ProfileSetup row", "", ""
+    # ProfileSetup is the durable source of truth if the prior job saved the
+    # Bluesky profile but its GitHub artifact/writeback was interrupted.
+    if norm_status(profile.get("status")) == "updated":
+        log(f"ProfileSetup row {profile['_row']} is already updated; skipping duplicate Bluesky write")
+        return "skipped - ProfileSetup row already updated", "updated", ""
     user, password = os.environ.get("BSKY_USER", ""), os.environ.get("BSKY_PASS") or account["password"]
     name, bio = pick(profile, "full_name"), short_profile_bio(pick(profile, "bio_description"))
     avatar, cover, remote_hint, desired = pick(profile, "avatar_file"), pick(profile, "cover_file"), pick(profile, "mega_account"), pick(profile, "username")
