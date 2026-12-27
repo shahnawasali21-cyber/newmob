@@ -452,10 +452,25 @@ def cmd_fetch(a):
             return
         gh_output("exists", "true")
         mega_get(f"{BACKUP_DIR}/{name}", SESSION, backup_remote)
-    try:
-        zip_path = mega_get(mega_find(APK_ZIP, remote_name=backup_remote), "apk/bluesky-backup.zip", backup_remote)
-    except RuntimeError as e:
-        die(str(e))
+    # APK archives are sometimes stored on a different Mega account/remote than
+    # session backups. Search the configured remotes in order instead of failing
+    # immediately on mega1 when the archive is actually on mega2+.
+    names = re.findall(r"^\\[(.+?)\\]", read_text(RCLONE_CONF), re.M)
+    requested_name = posixpath.basename(APK_ZIP)
+    candidates = [backup_remote] + [n for n in names if n != backup_remote]
+    zip_path = None
+    failures = []
+    for apk_remote in candidates:
+        try:
+            found = mega_find(APK_ZIP, remote_name=apk_remote)
+            log(f"APK archive found on remote '{apk_remote}' at '{found}'")
+            zip_path = mega_get(found, "apk/bluesky-backup.zip", apk_remote)
+            break
+        except RuntimeError as e:
+            failures.append(f"{apk_remote}: {e}")
+            log(f"APK not found on '{apk_remote}'; trying next configured remote")
+    if not zip_path:
+        die(f"Could not find APK archive '{requested_name}' on any configured Mega remote ({names}). " + " | ".join(failures[-3:]))
     with zipfile.ZipFile(zip_path) as z:
         z.extractall("apk/bluesky")
     for p in glob.glob("apk/bluesky/**/*", recursive=True):
