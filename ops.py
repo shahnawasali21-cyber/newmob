@@ -1138,9 +1138,9 @@ def upload_profile_image(file_path, remote_hint, pds, auth, label):
             if remote_hint and not hint_remote:
                 # ProfileSetup mega_account may be the Mega login email stored in
                 # a remote's rclone config; resolve it to the actual remote name.
-                for block in re.finditer(r"(?ms)^\\[(.+?)\\]\\s*\\n(.*?)(?=^\\[|\\Z)", read_text(RCLONE_CONF)):
+                for block in re.finditer(r"(?ms)^\[(.+?)\]\s*\n(.*?)(?=^\[|\Z)", read_text(RCLONE_CONF)):
                     remote_name, body = block.group(1), block.group(2)
-                    remote_user = re.search(r"(?im)^\\s*user\\s*=\\s*(.*?)\\s*$", body)
+                    remote_user = re.search(r"(?im)^\s*user\s*=\s*(.*?)\s*$", body)
                     if remote_name in remotes and remote_user and remote_user.group(1).strip().lower() == remote_hint.lower():
                         hint_remote = remote_name
                         break
