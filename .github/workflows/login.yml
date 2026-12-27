@@ -49,8 +49,9 @@ env:
   MEGA_APK_ZIP: blueskyapk/bluesky-backup.zip
   MEGA_BACKUP_DIR: blueskybackup
   GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
-  SKIP_PROFILE_SETUP: "true"
-  SHEET_ID: ${{ secrets.SHEET_ID || '1x1NvDQnNeEnbG-UIuMoPJg0wV4eeZgV1OqhZyWSs9mM' }}
+  # Do not set SKIP_PROFILE_SETUP here: successful logins should run profile setup
+  # when Settings.profile_setup is enabled and Credentials.profile_status is not updated.
+  SHEET_ID: ${{ secrets.SHEET_ID || '1x1NvDQnEnbG-UIuMoPJg0wV4eeZgV1OqhZyWSs9mM' }}
 
 jobs:
   prepare:
@@ -168,7 +169,7 @@ jobs:
           pattern: result-*
           path: results
           merge-multiple: true
-      - name: Write results to the Credentials tab (status + device)
+      - name: Write results to the Credentials tab (status + device + profile_status)
         run: |
           pip install -q gspread google-auth
           python3 ops.py apply results
