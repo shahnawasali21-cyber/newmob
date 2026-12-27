@@ -970,21 +970,26 @@ def description_caption(account, url_override=""):
     for row in rows[1:]:
         if len(row) <= col or not row[col].strip():
             continue
-        for line in row[col].splitlines():
-            line = _caption_clean(line)
-            line = _caption_mark_links(line, bool(url_override or os.environ.get("BSKY_LINK", "")))
-            if not line:
-                continue
-            body, ctas = [], []
-            for sentence in _caption_sentences(line):
-                is_cta = CAPTION_LINK_MARKER.search(sentence) or sentence.rstrip().endswith(":")
-                (ctas if is_cta else body).append(sentence)
-            if body:
-                entries.append({"caption": " ".join(body), "ctas": ctas})
-            elif ctas and entries:
-                entries[-1]["ctas"].extend(ctas)
-            elif ctas:
-                entries.append({"caption": "", "ctas": ctas})
+        # A Description cell may wrap one sentence across multiple spreadsheet
+        # lines (for example: "Welcome to your new addiction I'm" on one line
+        # and "the freak you dream about..." on the next). Joining the cell
+        # before sentence selection prevents publishing that dangling fragment.
+        cell_text = _caption_clean(row[col])
+        cell_text = _caption_mark_links(
+            cell_text, bool(url_override or os.environ.get("BSKY_LINK", ""))
+        )
+        if not cell_text:
+            continue
+        body, ctas = [], []
+        for sentence in _caption_sentences(cell_text):
+            is_cta = CAPTION_LINK_MARKER.search(sentence) or sentence.rstrip().endswith(":")
+            (ctas if is_cta else body).append(sentence)
+        if body:
+            entries.append({"caption": " ".join(body), "ctas": ctas})
+        elif ctas and entries:
+            entries[-1]["ctas"].extend(ctas)
+        elif ctas:
+            entries.append({"caption": "", "ctas": ctas})
     entries = [e for e in entries if e["caption"] or e["ctas"]]
     if not entries:
         return {"caption": "", "cta": "", "source": ""}
