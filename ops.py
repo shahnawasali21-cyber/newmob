@@ -711,6 +711,8 @@ def _caption_fix_grammar(text):
     text = re.sub(r"(?<!\.)\.\.(?!\.)", "...", text)
     text = re.sub(r"\s+(\.\.\.)", r"\1", text)
     text = re.sub(r"(?i)\bwith dirty mind\b", "with a dirty mind", text)
+    # Split this recurring run-on opener into two complete sentences.
+    text = re.sub(r"(?i)\b(addiction)\s+(I[’']m)\b", r"\1. \2", text)
     text = re.sub(r"(?i)\bsex ?tape\b", "SEX TAPE", text)
     text = re.sub(r"(?i)\bvip\b(?!\w)", "VIP", text)
     text = re.sub(r"\bi\b", "I", text)
