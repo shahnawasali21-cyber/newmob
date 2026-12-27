@@ -1142,7 +1142,7 @@ def cmd_plan(_):
 UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
 MAX_BLOB = 950_000
 PROFILE_TAB = "ProfileSetup"
-PROFILE_HEADERS = ["full_name", "username", "bio_description", "avatar_file", "cover_file", "mega_account", "status", "assigned_to", "assigned_aliases"]
+PROFILE_HEADERS = ["full_name", "username", "bio_description", "avatar_file", "cover_file", "mega_account", "status", "assigned_to", "assigned_aliases", "og_post_uri", "og_post_cid"]
 
 
 def http(method, url, body=None, headers=None, raw=False):
@@ -1347,6 +1347,117 @@ def profile_handle(base, pds, auth):
     raise RuntimeError(f"no available handle found based on '{stem}'")
 
 
+def _og_caption(bio, limit=80):
+    """Create a compact, readable post caption from the profile description."""
+    source = re.sub(r"https?://\S+|www\.\S+", " ", html.unescape(bio or ""), flags=re.I)
+    source = re.sub(r"[@#][\w.-]+", " ", source)
+    source = re.sub(r"[^\w\s'’-]", " ", source, flags=re.UNICODE)
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9'’-]*", source)
+    if not words:
+        return "A little more about me"
+    # Keep the post intentionally short; do not copy a long bio into the post.
+    caption = " ".join(words[:6]).strip()
+    return caption[:limit].rstrip()
+
+
+def _og_hashtags(account, limit=180):
+    raw = pick(account, "hashtags", "tags", "tag")
+    tags = re.findall(r"(?<!\S)#[\w]+", raw, flags=re.UNICODE)
+    if not tags:
+        tags = ["#" + x.lstrip("#") for x in re.findall(r"[\w]+", raw, flags=re.UNICODE)]
+    out = []
+    for tag in tags:
+        if tag not in out and len(" ".join(out + [tag])) <= limit:
+            out.append(tag)
+    return " ".join(out)
+
+
+def publish_and_pin_og_card(profile_ws, profile_hdr, profile, account, did, pds, auth, verified_profile):
+    """Publish an avatar-thumbnail external card, pin that exact post, and verify both."""
+    link = pick(account, "bio_link", "website", "link").strip()
+    if not link:
+        raise RuntimeError("Credentials.bio_link is empty; cannot create the requested OG card")
+    if not re.match(r"^https?://", link, re.I):
+        link = "https://" + link
+    parsed = urllib.parse.urlparse(link)
+    if not parsed.netloc:
+        raise RuntimeError(f"Credentials.bio_link is not a valid URL: {link}")
+    avatar = verified_profile.get("avatar")
+    if not avatar:
+        raise RuntimeError("OG card requires the account avatar, but the verified profile has no avatar blob")
+    bio = pick(profile, "bio_description")
+    card_description = short_profile_bio(bio, 180) or "A little glimpse into my world."
+    caption = _og_caption(bio)
+    hashtags = _og_hashtags(account)
+    post_text = caption + ("\n\n" + hashtags if hashtags else "")
+    if len(post_text) > 300:
+        raise RuntimeError("OG card post text exceeds Bluesky's 300-character limit")
+
+    uri_col = profile_hdr.index("og_post_uri") + 1
+    cid_col = profile_hdr.index("og_post_cid") + 1
+    post_uri = (profile.get("og_post_uri") or "").strip()
+    post_cid = (profile.get("og_post_cid") or "").strip()
+
+    # Reuse a post already created for this ProfileSetup row, so a pin retry
+    # never creates a second post after a successful publish.
+    if post_uri:
+        q = urllib.parse.urlencode({"uri": post_uri})
+        existing = http("GET", f"{pds}/xrpc/com.atproto.repo.getRecord?{q}", headers=auth)
+        existing_record = existing.get("value") or {}
+        post_cid = existing.get("cid") or post_cid
+        if not post_cid:
+            raise RuntimeError("saved OG post URI exists but its CID could not be recovered")
+        log(f"reusing previously published OG-card post {post_uri}")
+    else:
+        record = {
+            "$type": "app.bsky.feed.post",
+            "text": post_text,
+            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+            "embed": {
+                "$type": "app.bsky.embed.external",
+                "external": {
+                    "uri": link,
+                    "title": (pick(profile, "full_name") or account.get("username") or "My profile")[:200],
+                    "description": card_description,
+                    "thumb": avatar,
+                },
+            },
+        }
+        created = http("POST", f"{pds}/xrpc/com.atproto.repo.createRecord",
+                       {"repo": did, "collection": "app.bsky.feed.post", "record": record}, headers=auth)
+        post_uri, post_cid = created.get("uri", ""), created.get("cid", "")
+        if not post_uri or not post_cid:
+            raise RuntimeError("Bluesky did not return both URI and CID after publishing the OG card")
+        # Persist the URI immediately. If pinning or a later step fails, retry
+        # will pin this same post instead of publishing a duplicate.
+        retry(profile_ws.update_cell, profile["_row"], uri_col, post_uri)
+        retry(profile_ws.update_cell, profile["_row"], cid_col, post_cid)
+        profile["og_post_uri"], profile["og_post_cid"] = post_uri, post_cid
+        q = urllib.parse.urlencode({"uri": post_uri})
+        existing = http("GET", f"{pds}/xrpc.com.atproto.repo.getRecord?{q}", headers=auth) if False else http(
+            "GET", f"{pds}/xrpc/com.atproto.repo.getRecord?{q}", headers=auth)
+        if existing.get("cid") != post_cid:
+            raise RuntimeError("OG-card post was created but its record could not be verified")
+        log(f"published OG-card post {post_uri}")
+
+    # Pin the exact post by updating the actor profile's pinnedPost strong ref.
+    profile_q = urllib.parse.urlencode({"repo": did, "collection": "app.bsky.actor.profile", "rkey": "self"})
+    current = http("GET", f"{pds}/xrpc/com.atproto.repo.getRecord?{profile_q}", headers=auth)
+    actor_record, swap = current["value"], current.get("cid")
+    actor_record.setdefault("$type", "app.bsky.actor.profile")
+    actor_record["pinnedPost"] = {"uri": post_uri, "cid": post_cid}
+    put = {"repo": did, "collection": "app.bsky.actor.profile", "rkey": "self", "record": actor_record}
+    if swap:
+        put["swapRecord"] = swap
+    http("POST", f"{pds}/xrpc/com.atproto.repo.putRecord", put, headers=auth)
+    check = http("GET", f"{pds}/xrpc/com.atproto.repo.getRecord?{profile_q}", headers=auth)["value"]
+    pinned = check.get("pinnedPost") or {}
+    if pinned.get("uri") != post_uri or pinned.get("cid") != post_cid:
+        raise RuntimeError("OG-card post was published, but pin verification failed")
+    log(f"verified pinned OG-card post {post_uri}")
+    return post_uri
+
+
 def set_profile():
     cfg = load_settings()
     if not cfg.get("profile_setup", False):
@@ -1444,10 +1555,16 @@ def set_profile():
         except RuntimeError as e:
             mark_profile_row(profile_ws, profile_hdr, profile, user, "retry")
             return f"failed - profile saved but handle change failed: {e}", "", ""
+    # Publish and pin the profile OG card before allowing the workflow to mark
+    # this profile complete. The post URI is persisted for safe pin retries.
+    try:
+        og_uri = publish_and_pin_og_card(profile_ws, profile_hdr, profile, account, did, pds, auth, verified)
+    except Exception as e:
+        mark_profile_row(profile_ws, profile_hdr, profile, user, "retry")
+        return f"failed - OG-card publish/pin: {type(e).__name__}: {e}", "", ""
     # Keep the ProfileSetup row in_progress until the Mega1 backup has been
-    # uploaded and size-verified by cmd_finish. This makes retries safe if the
-    # profile write succeeds but backup storage or the workflow is interrupted.
-    return "profile saved" + (f" and handle changed to {final_handle}" if final_handle else ""), "updated", final_handle
+    # uploaded and size-verified by cmd_finish.
+    return "profile saved; OG card published and pinned: " + og_uri, "updated", final_handle
 
 
 def complete_profile_row(final_handle=""):
