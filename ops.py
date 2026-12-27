@@ -372,7 +372,8 @@ def _select_rows(a):
         elif a.mode == "profile":
             profile = select_profile(profile_rows, r["username"]) if done else None
             has_og_post = bool(profile and profile.get("og_post_uri"))
-            if done and not has_og_post:
+            profile_complete = bool(profile and norm_status(profile.get("status")) == "updated")
+            if done and not (has_og_post and profile_complete):
                 out.append(r["_row"])
         elif not done:
             if is_blocked(r) and not a.include_blocked:
