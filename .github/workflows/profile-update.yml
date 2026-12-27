@@ -60,7 +60,7 @@ jobs:
         id: session
         run: python3 ops.py fetch --session --session-only
       - name: Apply ProfileSetup data and upload refreshed session archive
-        if: steps.session.outcome == 'success'
+        if: steps.session.outcome == 'success' && steps.session.outputs.exists == 'true'
         env:
           BACKUP_EXISTS: "true"
         run: python3 ops.py finish profile
