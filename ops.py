@@ -471,6 +471,7 @@ DEFAULT_SETTINGS = [
     ["images_percent", "30", "Share of posts that are images (only the ratio to videos_percent matters)"],
     ["videos_percent", "70", "Share of posts that are videos"],
     ["posts_per_account", "5", "Posts per account per run (the workflow input max_videos overrides this when not 0)"],
+    ["profile_setup", "FALSE", "TRUE = apply one ProfileSetup row to each account and update its name, bio, avatar, cover and handle"],
     ["LINK_PERCENTAGE", "0", "Percentage of posts that include the account link from Credentials (bio_link/profile_link/website/link/url) in their caption (0-100)"],
     ["AUTO_CAPTIONS_ENABLED", "TRUE", "Generate a caption from the Description tab for each image/video post (TRUE/FALSE)"],
     ["hashtags_source", "credentials", "Hashtags to append: credentials (each account's Credentials.hashtags), postplan (PostPlan.hashtags), both, or none"],
@@ -517,7 +518,8 @@ def load_settings():
             "hashtags_source": str(raw.get("hashtags_source", "credentials")).strip().lower() or "credentials",
             "HASHTAG_POST_PERCENTAGE": min(100, _int(raw.get("hashtag_post_percentage"), 100)),
             "upload_folder": str(raw.get("upload_folder", "postmedia")).strip().strip("/") or "postmedia",
-            "move_folder": str(raw.get("move_folder", "postmedia_posted")).strip().strip("/") or "postmedia_posted"}
+            "move_folder": str(raw.get("move_folder", "postmedia_posted")).strip().strip("/") or "postmedia_posted",
+            "profile_setup": str(raw.get("profile_setup", "false")).strip().lower() in ("1", "true", "yes", "on")}
 
 
 def plan_types(n, img_pct, vid_pct):
