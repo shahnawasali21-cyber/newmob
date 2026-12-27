@@ -412,14 +412,15 @@ def reserve_profile_rows(rows_to_run, credential_rows):
                 "Resolve the duplicate account/alias mapping in Credentials or ProfileSetup first."
             )
         seen_profile_rows[profile["_row"]] = (credential_row, account["username"])
-        owner = account_key(profile.get("assigned_to", ""))
-        if owner and owner != user_key:
-            # select_profile may also match an alias; only the permanent owner may update it.
+        owner_values = [profile.get("assigned_to", "")]
+        owner_values.extend(re.split(r"[|,;]", profile.get("assigned_aliases", "")))
+        owner_keys = {account_key(v) for v in owner_values if account_key(v)}
+        if owner_keys and user_key not in owner_keys:
             raise RuntimeError(
                 f"ProfileSetup row {profile['_row']} is owned by '{profile.get('assigned_to')}', "
                 f"not '{account['username']}'. Refusing to update another account's profile."
             )
-        planned.append((credential_row, profile, account["username"], not owner))
+        planned.append((credential_row, profile, account["username"], not owner_keys))
 
     # Phase 2: all identities are unique; now reserve rows serially before matrix fan-out.
     for credential_row, profile, username, needs_claim in planned:
