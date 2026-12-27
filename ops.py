@@ -354,6 +354,10 @@ def is_blocked(row):
 
 def _select_rows(a):
     _, _, rows = accounts()
+    # The OG-card feature was added after some accounts had already been marked
+    # profile_status=updated. Include those accounts until their ProfileSetup
+    # row has a persisted OG-post URI; completed accounts are not reprocessed.
+    profile_rows = profile_sheet()[2] if a.mode == "profile" else []
     out, skipped, seen = [], 0, set()
     for r in rows:
         key = account_key(r["username"])
@@ -366,7 +370,9 @@ def _select_rows(a):
             if done:
                 out.append(r["_row"])
         elif a.mode == "profile":
-            if done and norm_status(pick(r, "profile_status", "profile_setup_status")) not in ("updated", "profilesaved"):
+            profile = select_profile(profile_rows, r["username"]) if done else None
+            has_og_post = bool(profile and profile.get("og_post_uri"))
+            if done and not has_og_post:
                 out.append(r["_row"])
         elif not done:
             if is_blocked(r) and not a.include_blocked:
@@ -1474,8 +1480,6 @@ def set_profile():
     account = my_row(creds_rows)
     if not account:
         return "failed - Credentials row not found", "", ""
-    if norm_status(pick(account, "profile_status", "profile_setup_status")) in ("updated", "profilesaved"):
-        return "skipped - profile already updated in Credentials", "updated", ""
     if "profile_status" not in creds_hdr:
         creds_ws.update_cell(1, len(creds_hdr) + 1, "profile_status")
         creds_hdr.append("profile_status")
@@ -1485,9 +1489,9 @@ def set_profile():
         return "failed - no unassigned ProfileSetup row", "", ""
     # ProfileSetup is the durable source of truth if the prior job saved the
     # Bluesky profile but its GitHub artifact/writeback was interrupted.
-    if norm_status(profile.get("status")) == "updated":
-        log(f"ProfileSetup row {profile['_row']} is already updated; skipping duplicate Bluesky write")
-        return "skipped - ProfileSetup row already updated", "updated", ""
+    if norm_status(profile.get("status")) == "updated" and profile.get("og_post_uri"):
+        log(f"ProfileSetup row {profile['_row']} already has a completed OG-card post; skipping duplicate publish")
+        return "skipped - profile and OG card already updated", "updated", ""
     user, password = os.environ.get("BSKY_USER", ""), os.environ.get("BSKY_PASS") or account["password"]
     name, bio = pick(profile, "full_name"), short_profile_bio(pick(profile, "bio_description"))
     avatar, cover, remote_hint, desired = pick(profile, "avatar_file"), pick(profile, "cover_file"), pick(profile, "mega_account"), pick(profile, "username")
