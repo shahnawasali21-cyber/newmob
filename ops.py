@@ -1255,7 +1255,7 @@ def write_result(status, profile_status=""):
     row, user = int(os.environ["BSKY_ROW"]), os.environ["BSKY_USER"]
     write_text(f"results/result-{row}.json", json.dumps(
         {"row": row, "username": user, "status": status, "device": os.environ.get("CHOICE", ""),
-         "profile_status": profile_status}))
+         "profile_status": profile_status, "final_username": os.environ.get("BSKY_FINAL_USER", "")}))
     log(f"row {row}: result '{status}' recorded")
 
 
@@ -1272,9 +1272,11 @@ def cmd_finish(a):
     profile_mark = ""
     if status == "logged in":
         try:
-            p, profile_mark = set_profile()
+            p, profile_mark, final_handle = set_profile()
+            if final_handle:
+                env_set("BSKY_FINAL_USER", final_handle)
         except Exception as e:
-            p = f"failed - {type(e).__name__}: {e}"
+            p, profile_mark = f"failed - {type(e).__name__}: {e}", ""
         write_text(f"{SHOTS}/profile_status.txt", p)
         log("profile: " + p)
         final = upload_backup() or final
