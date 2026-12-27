@@ -319,6 +319,7 @@ def mega_put(local, remote_path, retries=3, remote_name=None):
 
 def backup_name():
     safe = re.sub(r"[^A-Za-z0-9._@-]", "_", os.environ.get("BSKY_USER", ""))
+    safe = re.sub(r"[^A-Za-z0-9._@-]", "_", os.environ.get("BSKY_FINAL_USER") or os.environ.get("BSKY_USER", ""))
     return f"{os.environ.get('CHOICE', '')} - {safe}.session.tar.zst"
 
 
@@ -1224,7 +1225,7 @@ def set_profile():
             final_handle = profile_handle(desired, pds, auth)
         except RuntimeError as e:
             return f"failed - profile saved but handle change failed: {e}", "", ""
-    profile_ws.update_cell(profile["_row"], profile_hdr.index("assigned_to") + 1, norm_user(user))
+    profile_ws.update_cell(profile["_row"], profile_hdr.index("assigned_to") + 1, norm_user(final_handle or user))
     profile_ws.update_cell(profile["_row"], profile_hdr.index("status") + 1, "assigned")
     return "profile saved" + (f" and handle changed to {final_handle}" if final_handle else ""), "updated", final_handle
 
