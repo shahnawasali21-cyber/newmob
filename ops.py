@@ -18,7 +18,7 @@ Env: GSHEET_SA_JSON, SHEET_ID (optional), RCLONE_CONF, MEGA_APK_ZIP, MEGA_BACKUP
 import argparse, difflib, glob, html, io, itertools, json, os, posixpath, random, re, subprocess, sys, tempfile, time, textwrap, unicodedata
 import urllib.error, urllib.parse, urllib.request, zipfile
 
-DEFAULT_SHEET_ID = "1x1NvDQnNeEnbG-UIuMoPJg0wV4eeZgV1OqhZyWSs9mM"
+DEFAULT_SHEET_ID = "1x1NvDQnEnbG-UIuMoPJg0wV4eeZgV1OqhZyWSs9mM"
 COLS = ["password", "username", "status", "device"]
 APK_ZIP = os.environ.get("MEGA_APK_ZIP", "blueskyapk/bluesky-backup.zip")
 BACKUP_DIR = os.environ.get("MEGA_BACKUP_DIR", "blueskybackup")
@@ -102,7 +102,23 @@ def retry(fn, *a, tries=6, **kw):
 def book():
     import gspread
     gc = gspread.service_account_from_dict(json.loads(os.environ["GSHEET_SA_JSON"]))
-    return retry(gc.open_by_key, os.environ.get("SHEET_ID") or DEFAULT_SHEET_ID)
+    configured = (os.environ.get("SHEET_ID") or "").strip()
+    candidates = []
+    for sheet_id in (configured, DEFAULT_SHEET_ID):
+        if sheet_id and sheet_id not in candidates:
+            candidates.append(sheet_id)
+    last_error = None
+    for sheet_id in candidates:
+        try:
+            return retry(gc.open_by_key, sheet_id)
+        except gspread.SpreadsheetNotFound as e:
+            last_error = e
+            log(f"Google Sheet '{sheet_id}' returned 404; trying the configured default if different")
+    raise RuntimeError(
+        "Google Sheet could not be opened (404). Checked SHEET_ID and the repository default. "
+        "Confirm the sheet ID and share the spreadsheet with the service-account email in GSHEET_SA_JSON "
+        "as Editor. A job-count/parallelism change will not fix spreadsheet access."
+    ) from last_error
 
 
 def canon(h):
@@ -111,6 +127,12 @@ def canon(h):
 
 def norm_user(u):
     return (u or "").strip().lower().lstrip("@")
+
+
+def account_key(u):
+    """Stable account key; treat bare handles and *.bsky.social as the same account."""
+    value = norm_user(u)
+    return value[:-len(".bsky.social")] if value.endswith(".bsky.social") else value
 
 
 def norm_status(s):
@@ -332,8 +354,13 @@ def is_blocked(row):
 
 def _select_rows(a):
     _, _, rows = accounts()
-    out, skipped = [], 0
+    out, skipped, seen = [], 0, set()
     for r in rows:
+        key = account_key(r["username"])
+        if key in seen:
+            log(f"skipping duplicate Credentials username '{r['username']}' on sheet row {r['_row']}")
+            continue
+        seen.add(key)
         done = norm_status(r["status"]) == "loggedin"
         if a.mode == "loggedin":
             if done:
@@ -1121,13 +1148,15 @@ def profile_sheet():
 
 
 def select_profile(profile_rows, account_user):
-    user = norm_user(account_user).split(".bsky.social")[0]
-    assigned = next((r for r in profile_rows if norm_user(r.get("assigned_to")) == user
+    user = account_key(account_user)
+    assigned = next((r for r in profile_rows if account_key(r.get("assigned_to")) == user
                      and norm_status(r.get("status")) == "assigned"), None)
     if assigned:
         return assigned
-    exact = next((r for r in profile_rows if norm_user(r.get("username")).split(".bsky.social")[0] == user
+    exact = next((r for r in profile_rows if account_key(r.get("username")) == user
                   and not r.get("status") and not r.get("assigned_to")), None)
+    # Keep sequential fallback for intentionally generic profile rows. The profile-update
+    # workflow runs one account at a time so two accounts cannot claim the same row.
     return exact or next((r for r in profile_rows if not r.get("status") and not r.get("assigned_to")), None)
 
 
@@ -1271,7 +1300,10 @@ def set_profile():
     final_handle = ""
     if image_errors:
         return "failed - profile saved with image error(s): " + "; ".join(image_errors), "", ""
-    if desired:
+    current_handle = s.get("handle", "")
+    # Updating a handle to the account's existing handle can be reported as "taken";
+    # the old fallback then appended 2, 3, ... and unintentionally changed the username.
+    if desired and account_key(desired) != account_key(current_handle):
         try:
             final_handle = profile_handle(desired, pds, auth)
         except RuntimeError as e:
