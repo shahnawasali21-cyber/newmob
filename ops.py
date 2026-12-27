@@ -455,7 +455,7 @@ def cmd_fetch(a):
     # APK archives are sometimes stored on a different Mega account/remote than
     # session backups. Search the configured remotes in order instead of failing
     # immediately on mega1 when the archive is actually on mega2+.
-    names = re.findall(r"^\\[(.+?)\\]", read_text(RCLONE_CONF), re.M)
+    names = re.findall(r"^\[(.+?)\]", read_text(RCLONE_CONF), re.M)
     requested_name = posixpath.basename(APK_ZIP)
     candidates = [backup_remote] + [n for n in names if n != backup_remote]
     zip_path = None
