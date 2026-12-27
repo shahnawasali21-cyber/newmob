@@ -1308,6 +1308,9 @@ def cmd_apply(a):
             v = (res.get(k) or "").strip()
             if v and v != r[k]:
                 cells.append({"range": gspread.utils.rowcol_to_a1(res["row"], hdr.index(k) + 1), "values": [[v]]})
+        final_user = (res.get("final_username") or "").strip()
+        if final_user and final_user != r["username"] and "username" in hdr:
+            cells.append({"range": gspread.utils.rowcol_to_a1(res["row"], hdr.index("username") + 1), "values": [[final_user]]})
         log(f"row {res['row']}: status={res['status']}")
     if cells:
         retry(ws.batch_update, cells)
