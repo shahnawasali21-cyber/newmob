@@ -1071,7 +1071,7 @@ def cmd_plan(_):
 UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
 MAX_BLOB = 950_000
 PROFILE_TAB = "ProfileSetup"
-PROFILE_HEADERS = ["full_name", "username", "bio_description", "avatar_file", "cover_file", "mega_account", "status", "assigned_to"]
+PROFILE_HEADERS = ["full_name", "username", "bio_description", "avatar_file", "cover_file", "mega_account", "status", "assigned_to", "assigned_aliases"]
 
 
 def http(method, url, body=None, headers=None, raw=False):
@@ -1150,7 +1150,12 @@ def profile_sheet():
 def select_profile(profile_rows, account_user):
     """Find this account's permanently reserved profile, or one genuinely unclaimed row."""
     user = account_key(account_user)
-    assigned = [r for r in profile_rows if account_key(r.get("assigned_to")) == user]
+    def owners(row):
+        values = [row.get("assigned_to", "")]
+        values.extend(re.split(r"[|,;]", row.get("assigned_aliases", "")))
+        return {account_key(value) for value in values if account_key(value)}
+
+    assigned = [r for r in profile_rows if user in owners(r)]
     if len(assigned) > 1:
         rows = [r["_row"] for r in assigned]
         raise RuntimeError(f"account '{account_user}' owns multiple ProfileSetup rows {rows}; refusing ambiguous profile data")
@@ -1169,7 +1174,7 @@ def select_profile(profile_rows, account_user):
     return next((r for r in profile_rows if not r.get("status") and not r.get("assigned_to")), None)
 
 
-def mark_profile_row(profile_ws, profile_hdr, profile, account_user, status):
+def mark_profile_row(profile_ws, profile_hdr, profile, account_user, status, aliases=None):
     """Persist ownership and lifecycle state together in one Sheets batch request."""
     import gspread
     row = profile["_row"]
@@ -1179,8 +1184,16 @@ def mark_profile_row(profile_ws, profile_hdr, profile, account_user, status):
         {"range": gspread.utils.rowcol_to_a1(row, owner_col), "values": [[norm_user(account_user)]]},
         {"range": gspread.utils.rowcol_to_a1(row, status_col), "values": [[status]]},
     ]
+    known_aliases = [x.strip() for x in re.split(r"[|,;]", profile.get("assigned_aliases", "")) if x.strip()]
+    for alias in aliases or []:
+        if alias and account_key(alias) != account_key(account_user) and all(account_key(alias) != account_key(x) for x in known_aliases):
+            known_aliases.append(norm_user(alias))
+    if "assigned_aliases" in profile_hdr:
+        alias_col = profile_hdr.index("assigned_aliases") + 1
+        updates.append({"range": gspread.utils.rowcol_to_a1(row, alias_col), "values": [[" | ".join(known_aliases)]]})
     retry(profile_ws.batch_update, updates, value_input_option="RAW")
     profile["assigned_to"] = norm_user(account_user)
+    profile["assigned_aliases"] = " | ".join(known_aliases)
     profile["status"] = status
 
 
@@ -1343,7 +1356,7 @@ def set_profile():
             return f"failed - profile saved but handle change failed: {e}", "", ""
     # Ownership remains the original Credentials username; changing it to the new
     # handle would orphan the reservation if the Credentials-sheet update later fails.
-    mark_profile_row(profile_ws, profile_hdr, profile, user, "updated")
+    mark_profile_row(profile_ws, profile_hdr, profile, user, "updated", aliases=[final_handle] if final_handle else [])
     return "profile saved" + (f" and handle changed to {final_handle}" if final_handle else ""), "updated", final_handle
 
 
