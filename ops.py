@@ -1076,8 +1076,13 @@ def profile_sheet():
         ws = retry(b.worksheet, PROFILE_TAB)
     except gspread.WorksheetNotFound:
         ws = retry(b.add_worksheet, PROFILE_TAB, 100, len(PROFILE_HEADERS))
-        retry(ws.update, range_name="A1", values=[PROFILE_HEADERS])
-        log("created ProfileSetup tab with required columns")
+        seed_profiles = [
+            PROFILE_HEADERS,
+            ["40kbaby", "bayb40k", "40kbabby! Welcome to titty Wonderland where all your titty dreams come true. Send a request for your own personal video; don't be shy.", "avatars/bayb40k_avatar.jpg", "covers/bayb40k_cover.jpg", "willa82_487@cosas.lat", "", ""],
+            ["Teanna James", "theonlymrsperfect", "Welcome to my world of soft touches, slow tease, and quiet luxury. I'm Teanna James—your favorite escape in silk. Feminine, sensual, and just the right kind of spoiled. Think long glances, whispered secrets, and my wishlist will help my late-night fantasies. Soft moans, lace lingerie, and the art of the tease. I give luxury girlfriend vibes with a wild little edge, just for you. Subscribe for daily exclusive content, messages for extras, custom videos and voice notes, real-time life vlogs added each week, and pay-per-view live attractions. I don't rush the fantasy; I make you feel it. Let's make this our little secret. Xo, Teanna James. Wishlist:", "avatars/theonlymrsperfect_avatar.jpg", "covers/theonlymrsperfect_cover.jpg", "willa82_487@cosas.lat", "", ""],
+        ]
+        retry(ws.update, range_name="A1", values=seed_profiles)
+        log("created ProfileSetup tab and seeded the two provided profiles")
     vals = retry(ws.get_all_values)
     hdr = [canon(x) for x in (vals[0] if vals else [])]
     for col in PROFILE_HEADERS:
