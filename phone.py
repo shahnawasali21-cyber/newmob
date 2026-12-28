@@ -1005,7 +1005,15 @@ def post_all():
     kinds = ops.plan_types(n, img_pct, vid_pct)
     log(f"{USER}: images {img_pct}% / videos {vid_pct}%, {n} post(s) -> {kinds.count('image')} image(s), {kinds.count('video')} video(s)")
     summary, fails = {"user": USER, "posted": 0, "failed": 0, "images": 0, "videos": 0}, 0
-    for i, kind in enumerate(kinds, 1):
+    # Search every currently-open PostPlan row if some media is missing or posts fail.
+    # Keep the configured successful-post target, not the number of attempts.
+    max_attempts = max(n, sum(ops.counts().values()))
+    attempts = 0
+    i = 0
+    while summary["posted"] < n and attempts < max_attempts:
+        kind = kinds[i % len(kinds)] if kinds else "image"
+        i += 1
+        attempts += 1
         item = ops.claim(kind)
         if not item:
             other = "video" if kind == "image" else "image"
@@ -1023,6 +1031,13 @@ def post_all():
             fails = 0
             log("POSTED")
             ops.post_move_done(item)
+        except ops.MediaNotFoundError as e:
+            log("MEDIA NOT FOUND - marking row terminal and continuing:", str(e))
+            try:
+                ops.set_status(item["row"], "not found")
+            except Exception as e2:
+                log("could not write not-found status:", e2)
+            summary["failed"] += 1
         except Exception as e:
             log("FAILED:", f"{type(e).__name__}: {e}")
             try:
@@ -1033,9 +1048,7 @@ def post_all():
             fails += 1
         finally:
             cleanup_media()
-        if fails >= MAX_CONSECUTIVE_FAILS:
-            log(f"{fails} failures in a row - stopping this account")
-            break
+        # Don't stop after a streak of failures; other available sheet rows may work.
     ops.write_text(f"{OUT}/post_summary.json", json.dumps(summary))
     log("summary", summary)
 
