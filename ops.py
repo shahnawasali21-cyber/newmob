@@ -54,6 +54,11 @@ def die(msg):
     sys.exit(f"ERROR: {msg}")
 
 
+class MediaNotFoundError(RuntimeError):
+    """Definitive missing media; mark the sheet row and continue posting others."""
+
+
+
 def _append(env_name, text):
     path = os.environ.get(env_name)
     if path:
@@ -245,7 +250,7 @@ def choose_media_remote(item):
             log(f"media '{name}' found on whole drive at '{found}' on '{chosen}'")
             return chosen
         log(f"'{name}' not found on '{chosen}' (upload folder or whole drive)")
-    die(f"media '{name}' not found on configured media remotes {candidates}; checked '{upload_folder}' recursively and each drive to depth 12.")
+    raise MediaNotFoundError(f"media '{name}' not found on configured media remotes {candidates}; checked '{upload_folder}' recursively and each drive to depth 12.")
 
 
 TRANSIENT = re.compile(r"previous auth keys failed|unexpected end of JSON|too many requests|EAGAIN|temporarily|"
@@ -704,6 +709,9 @@ def _cell(vals, i, c):
 
 def is_open(status):
     s = canon(status)
+    # A confirmed missing file is terminal until its filename/media is corrected.
+    if s in ("not_found", "notfound"):
+        return False
     return s in ("", "pending", "new", "todo", "ready", "not_posted_retry") or (os.environ.get("RETRY_FAILED") == "true" and s == "failed")
 
 
