@@ -1561,30 +1561,15 @@ def set_profile():
     # ProfileSetup is the durable source of truth if the prior job saved the
     # Bluesky profile but its GitHub artifact/writeback was interrupted.
     if norm_status(profile.get("status")) == "updated" and profile.get("og_post_uri"):
-        # Even completed rows must reconcile a stale ProfileSetup handle with
-        # the canonical Credentials username before returning early.
-        canonical_user = norm_user(account.get("username"))
-        if "username" in profile_hdr and canonical_user and norm_user(profile.get("username")) != canonical_user:
-            username_col = profile_hdr.index("username") + 1
-            retry(profile_ws.update_cell, profile["_row"], username_col, canonical_user)
-            profile["username"] = canonical_user
-            log(f"ProfileSetup username synchronized to Credentials.username: {canonical_user}")
         log(f"ProfileSetup row {profile['_row']} already has a completed OG-card post; skipping duplicate publish")
         return "skipped - profile and OG card already updated", "updated", ""
     user, password = os.environ.get("BSKY_USER", ""), os.environ.get("BSKY_PASS") or account["password"]
     name, bio = pick(profile, "full_name"), short_profile_bio(pick(profile, "bio_description"))
     avatar, cover, remote_hint = pick(profile, "avatar_file"), pick(profile, "cover_file"), pick(profile, "mega_account")
-    # Credentials.username is the canonical account handle used to restore this
-    # session. ProfileSetup.username can be stale/shortened (e.g. "paopao95")
-    # while the logged-in account is "paopao952.bsky.social". Never change the
-    # account to a different handle because of an outdated ProfileSetup cell.
-    desired = norm_user(account.get("username") or user)
-    if "username" in profile_hdr and desired and norm_user(profile.get("username")) != desired:
-        import gspread
-        username_col = profile_hdr.index("username") + 1
-        retry(profile_ws.update_cell, profile["_row"], username_col, desired)
-        profile["username"] = desired
-        log(f"ProfileSetup username synchronized to Credentials.username: {desired}")
+    # ProfileSetup.username is descriptive sheet data only. Do not change the
+    # account handle here; profile setup still updates name, bio, avatar, cover,
+    # OG card and pin using the restored account session.
+    desired = ""
     if not (name or bio or avatar or cover or desired):
         return "skipped - ProfileSetup row has no data", "", ""
     # Claim the row before any network/API/image work. Retries for this account
