@@ -625,7 +625,8 @@ DEFAULT_SETTINGS = [
     ["images_percent", "30", "Share of posts that are images (only the ratio to videos_percent matters)"],
     ["videos_percent", "70", "Share of posts that are videos"],
     ["posts_per_account", "5", "Posts per account per run (the workflow input max_videos overrides this when not 0)"],
-    ["profile_setup", "FALSE", "TRUE = apply one ProfileSetup row to each account and update its name, bio, avatar, cover and handle"],
+    ["profile_setup", "FALSE", "TRUE = apply one ProfileSetup row to each account and update its name, bio, avatar and cover"],
+    ["updateusername", "FALSE", "TRUE = change the Bluesky handle to ProfileSetup.username; FALSE = leave the current handle unchanged"],
     ["LINK_PERCENTAGE", "0", "Percentage of posts that include the account link from Credentials (bio_link/profile_link/website/link/url) in their caption (0-100)"],
     ["AUTO_CAPTIONS_ENABLED", "TRUE", "Generate a caption from the Description tab for each image/video post (TRUE/FALSE)"],
     ["hashtags_source", "credentials", "Hashtags to append: credentials (each account's Credentials.hashtags), postplan (PostPlan.hashtags), both, or none"],
@@ -673,7 +674,8 @@ def load_settings():
             "HASHTAG_POST_PERCENTAGE": min(100, _int(raw.get("hashtag_post_percentage"), 100)),
             "upload_folder": str(raw.get("upload_folder", "postmedia")).strip().strip("/") or "postmedia",
             "move_folder": str(raw.get("move_folder", "postmedia_posted")).strip().strip("/") or "postmedia_posted",
-            "profile_setup": str(raw.get("profile_setup", "false")).strip().lower() in ("1", "true", "yes", "on")}
+            "profile_setup": str(raw.get("profile_setup", "false")).strip().lower() in ("1", "true", "yes", "on"),
+            "updateusername": str(raw.get("updateusername", "false")).strip().lower() in ("1", "true", "yes", "on")}
 
 
 def plan_types(n, img_pct, vid_pct):
@@ -1566,10 +1568,10 @@ def set_profile():
     user, password = os.environ.get("BSKY_USER", ""), os.environ.get("BSKY_PASS") or account["password"]
     name, bio = pick(profile, "full_name"), short_profile_bio(pick(profile, "bio_description"))
     avatar, cover, remote_hint = pick(profile, "avatar_file"), pick(profile, "cover_file"), pick(profile, "mega_account")
-    # ProfileSetup.username is descriptive sheet data only. Do not change the
-    # account handle here; profile setup still updates name, bio, avatar, cover,
-    # OG card and pin using the restored account session.
-    desired = ""
+    # Handle changes are controlled independently by Settings.updateusername.
+    # When enabled, use the requested handle from the matching ProfileSetup row.
+    desired = norm_user(pick(profile, "username")) if cfg.get("updateusername", False) else ""
+    log(f"Settings.updateusername={cfg.get('updateusername', False)}; handle update {'enabled' if desired else 'disabled'}")
     if not (name or bio or avatar or cover or desired):
         return "skipped - ProfileSetup row has no data", "", ""
     # Claim the row before any network/API/image work. Retries for this account
