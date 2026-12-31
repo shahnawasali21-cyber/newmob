@@ -204,53 +204,53 @@ def media_remotes():
 
 
 def choose_media_remote(item):
-    """Find PostPlan media by exact basename, checking folder recursively and then drive-wide."""
-    explicit = (item.get("mega_account") or "").strip()
+    """Find a PostPlan filename across every configured media Mega remote.
+
+    The PostPlan mega_account column is intentionally ignored: the RCLONE_CONF
+    secret is the source of truth for which megaN accounts are available.
+    mega1 remains reserved for APK/session backups; media search uses mega2+.
+    """
     pool = media_remotes()
-    if explicit:
-        if explicit not in pool:
-            die(f"PostPlan mega_account '{explicit}' is not in media remotes {pool}")
-        candidates = [explicit]
-    else:
-        candidates = pool
-    name = posixpath.basename((item.get("file_name") or "").strip().strip("/"))
+    raw_name = (item.get("file_name") or "").strip().strip("/")
+    name = posixpath.basename(raw_name)
+    if not name:
+        raise MediaNotFoundError("PostPlan row has an empty File Name; cannot search Mega.")
+
     cfg = load_settings()
     upload_folder = cfg["upload_folder"].strip("/")
-    for chosen in candidates:
-        # First try the configured upload folder's top level, preserving the
-        # old fast path; then recursively look inside it for nested albums.
-        folder = rclone("lsf", rp(upload_folder, chosen), "--files-only", timeout=90, attempts=2)
-        if folder.returncode == 0 and name in folder.stdout.splitlines():
-            path = f"{upload_folder}/{name}"
-            item["mega_remote"], item["mega_path"] = chosen, path
-            item["move_folder"] = cfg["move_folder"]
-            log(f"media '{name}' found at '{path}' on '{chosen}'")
-            return chosen
+    log(f"searching sheet filename '{name}' across all configured media remotes: {pool}")
+    # Don't search only the remote named in PostPlan. Search every media remote
+    # from the secret and inspect its recursive listing once; this also catches
+    # files stored outside the configured upload folder or in album subfolders.
+    for chosen in pool:
+        log(f"searching filename '{name}' on '{chosen}' (recursive whole-drive listing)")
+        search = rclone("lsf", rp("", chosen), "-R", "--files-only", "--max-depth", "12",
+                        timeout=240, attempts=2)
+        if search.returncode != 0:
+            log(f"could not list '{chosen}': {tail(search, 500)}; continuing to next Mega remote")
+            continue
 
-        log(f"'{name}' not found at top level of '{upload_folder}' on '{chosen}'; trying recursive search")
-        search = rclone("lsf", rp(upload_folder, chosen), "-R", "--files-only", "--max-depth", "12", timeout=180, attempts=2)
-        hits = [p.strip("/") for p in search.stdout.splitlines()
-                if posixpath.basename(p.strip("/")).lower() == name.lower()] if search.returncode == 0 else []
-        if hits:
-            found = sorted(hits, key=lambda p: (p.count("/"), p))[0]
-            path = f"{upload_folder}/{found}"
-            item["mega_remote"], item["mega_path"] = chosen, path
-            item["move_folder"] = cfg["move_folder"]
-            log(f"media '{name}' found recursively at '{path}' on '{chosen}'")
-            return chosen
+        paths = [p.strip("/") for p in search.stdout.splitlines() if p.strip("/")]
+        hits = [p for p in paths if posixpath.basename(p).casefold() == name.casefold()]
+        if not hits:
+            log(f"'{name}' not found on '{chosen}'; checking next configured media account")
+            continue
 
-        log(f"'{name}' not found under '{upload_folder}' on '{chosen}'; searching whole Mega drive")
-        search = rclone("lsf", rp("", chosen), "-R", "--files-only", "--max-depth", "12", timeout=240, attempts=2)
-        hits = [p.strip("/") for p in search.stdout.splitlines()
-                if posixpath.basename(p.strip("/")).lower() == name.lower()] if search.returncode == 0 else []
-        if hits:
-            found = sorted(hits, key=lambda p: (p.count("/"), p))[0]
-            item["mega_remote"], item["mega_path"] = chosen, found
-            item["move_folder"] = cfg["move_folder"]
-            log(f"media '{name}' found on whole drive at '{found}' on '{chosen}'")
-            return chosen
-        log(f"'{name}' not found on '{chosen}' (upload folder or whole drive)")
-    raise MediaNotFoundError(f"media '{name}' not found on configured media remotes {candidates}; checked '{upload_folder}' recursively and each drive to depth 12.")
+        # Prefer a matching file in the configured incoming folder, then the
+        # shallowest match. Keep its actual path so download/move uses the hit.
+        def rank(path):
+            in_upload = path == upload_folder or path.startswith(upload_folder + "/")
+            return (0 if in_upload else 1, path.count("/"), path.casefold(), path)
+        found = sorted(hits, key=rank)[0]
+        item["mega_remote"], item["mega_path"] = chosen, found
+        item["move_folder"] = cfg["move_folder"]
+        log(f"sheet filename '{name}' found at '{found}' on '{chosen}' ({len(hits)} exact basename match(es)); ignoring PostPlan mega_account")
+        return chosen
+
+    raise MediaNotFoundError(
+        f"sheet filename '{name}' not found on any configured media remote {pool}; "
+        f"searched each whole drive recursively to depth 12. PostPlan mega_account was ignored."
+    )
 
 
 TRANSIENT = re.compile(r"previous auth keys failed|unexpected end of JSON|too many requests|EAGAIN|temporarily|"
