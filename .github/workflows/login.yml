@@ -42,6 +42,8 @@ jobs:
       rows: ${{ steps.p.outputs.rows }}
     steps:
       - uses: actions/checkout@v4
+      - name: Validate Python workflow helpers
+        run: python3 -m py_compile ops.py phone.py
       - name: List sheet rows that still need a login
         id: p
         env:
