@@ -1992,9 +1992,11 @@ def _sync_devices_inventory(device_files):
         if not info.get("device_key"):
             log(f"skip {path}: missing device_key")
             continue
-        row_values = [str(info.get(name, "")) for name in canonical]
         found_row = next((i + 2 for i, row in enumerate(values[1:])
                           if len(row) > key_col and row[key_col] == info["device_key"]), None)
+        previous_values = values[found_row - 1] if found_row else []
+        row_values = [str(info[name]) if name in info else (previous_values[i] if i < len(previous_values) else "")
+                      for i, name in enumerate(canonical)]
         if found_row:
             first = gspread.utils.rowcol_to_a1(found_row, 1)
             last = gspread.utils.rowcol_to_a1(found_row, len(canonical))
