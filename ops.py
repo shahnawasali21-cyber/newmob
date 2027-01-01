@@ -1959,12 +1959,62 @@ def cmd_finish(a):
     write_result(final, profile_mark)
 
 
+def _sync_devices_inventory(device_files):
+    """Upsert actual emulator properties into the Devices worksheet; never configure/spoof a device."""
+    import gspread
+    headers = ["device_key", "device_name", "environment_type", "avd_profile", "brand", "manufacturer",
+               "model", "build_id", "build_fingerprint", "product", "device_code", "android_version",
+               "android_sdk", "screen_width", "screen_height", "density_dpi", "status", "last_seen_utc", "source"]
+    spreadsheet = book()
+    try:
+        ws = retry(spreadsheet.worksheet, "Devices")
+    except gspread.WorksheetNotFound:
+        ws = retry(spreadsheet.add_worksheet, title="Devices", rows=100, cols=len(headers))
+    values = retry(ws.get_all_values)
+    current = values[0] if values else []
+    canonical = [canon(x) for x in current]
+    changed = False
+    for name in headers:
+        if name not in canonical:
+            current.append(name)
+            canonical.append(name)
+            changed = True
+    if not values:
+        changed = True
+    if changed:
+        last = gspread.utils.rowcol_to_a1(1, len(current))
+        retry(ws.batch_update, [{"range": f"A1:{last}", "values": [current]}], value_input_option="RAW")
+        values = [current]
+    key_col = canonical.index("device_key")
+    for path in device_files:
+        with open(path, encoding="utf-8") as f:
+            info = json.load(f)
+        if not info.get("device_key"):
+            log(f"skip {path}: missing device_key")
+            continue
+        row_values = [str(info.get(name, "")) for name in canonical]
+        found_row = next((i + 2 for i, row in enumerate(values[1:])
+                          if len(row) > key_col and row[key_col] == info["device_key"]), None)
+        if found_row:
+            first = gspread.utils.rowcol_to_a1(found_row, 1)
+            last = gspread.utils.rowcol_to_a1(found_row, len(canonical))
+            retry(ws.batch_update, [{"range": f"{first}:{last}", "values": [row_values]}], value_input_option="RAW")
+            values[found_row - 1] = row_values
+        else:
+            retry(ws.append_row, row_values, value_input_option="RAW")
+            values.append(row_values)
+        log(f"Devices inventory updated from actual emulator runtime: {info.get('model') or info.get('device_name')} / API {info.get('android_sdk')}")
+
+
 def cmd_apply(a):
     import gspread
     os.makedirs(a.dir, exist_ok=True)
     files = sorted(glob.glob(os.path.join(a.dir, "**", "result-*.json"), recursive=True))
+    device_files = sorted(glob.glob(os.path.join(a.dir, "**", "device-info-*.json"), recursive=True))
+    if device_files:
+        _sync_devices_inventory(device_files)
     if not files:
-        return log("no result files - nothing to write")
+        return log("no account result files - Devices inventory sync complete" if device_files else "no result files - nothing to write")
     ws, hdr, rows = accounts()
     if "profile_status" not in hdr:
         ws.update_cell(1, len(hdr) + 1, "profile_status")
@@ -1973,11 +2023,12 @@ def cmd_apply(a):
             account.setdefault("profile_status", "")
         log("added profile_status tracking column to Credentials")
     by_row, cells = {r["_row"]: r for r in rows}, []
-    for p in files:
-        res = json.load(open(p, encoding="utf-8"))
+    for path in files:
+        with open(path, encoding="utf-8") as f:
+            res = json.load(f)
         r = by_row.get(res["row"])
         if not r or r["username"] != res["username"]:
-            log(f"skip {p}: row {res['row']} no longer matches the sheet")
+            log(f"skip {path}: row {res['row']} no longer matches the sheet")
             continue
         for k in ("status", "device", "profile_status"):
             v = (res.get(k) or "").strip()
