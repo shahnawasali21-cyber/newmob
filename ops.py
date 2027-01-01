@@ -400,7 +400,18 @@ def _select_rows(a):
             profile = select_profile(profile_rows, r["username"]) if done else None
             has_og_post = bool(profile and profile.get("og_post_uri"))
             profile_complete = bool(profile and norm_status(profile.get("status")) == "updated")
-            if done and not (has_og_post and profile_complete):
+            settings = load_settings()
+            wanted_link = pick(r, "bio_link", "profile_link", "website", "link", "url").strip()
+            wanted_title = _profile_link_title(pick(profile or {}, "bio_description"))
+            pronouns_missing = bool(profile and profile.get("profile_pronouns", "").strip().lower() != "she/her")
+            link_missing = bool(profile and (
+                (settings.get("biolink", True) and wanted_link and
+                 (profile.get("profile_link_url", "").strip() != _profile_link_url(wanted_link) or
+                  profile.get("profile_link_title", "").strip() != wanted_title or
+                  not profile.get("profile_link_uri", "").strip()))
+                or (not settings.get("biolink", True) and profile.get("profile_link_uri", "").strip())
+            ))
+            if done and not (has_og_post and profile_complete and not pronouns_missing and not link_missing):
                 out.append(r["_row"])
         elif not done:
             if is_blocked(r) and not a.include_blocked:
@@ -631,6 +642,7 @@ DEFAULT_SETTINGS = [
     ["posts_per_account", "5", "Posts per account per run (the workflow input max_videos overrides this when not 0)"],
     ["profile_setup", "FALSE", "TRUE = apply one ProfileSetup row to each account and update its name, bio, avatar and cover"],
     ["updateusername", "FALSE", "TRUE = change the Bluesky handle to ProfileSetup.username; FALSE = leave the current handle unchanged"],
+    ["biolink", "TRUE", "TRUE = add/update Credentials.bio_link as a titled Bluesky profile link; FALSE = remove the link managed by this workflow"],
     ["LINK_PERCENTAGE", "0", "Percentage of posts that include the account link from Credentials (bio_link/profile_link/website/link/url) in their caption (0-100)"],
     ["AUTO_CAPTIONS_ENABLED", "TRUE", "Generate a caption from the Description tab for each image/video post (TRUE/FALSE)"],
     ["hashtags_source", "credentials", "Hashtags to append: credentials (each account's Credentials.hashtags), postplan (PostPlan.hashtags), both, or none"],
@@ -679,7 +691,8 @@ def load_settings():
             "upload_folder": str(raw.get("upload_folder", "postmedia")).strip().strip("/") or "postmedia",
             "move_folder": str(raw.get("move_folder", "postmedia_posted")).strip().strip("/") or "postmedia_posted",
             "profile_setup": str(raw.get("profile_setup", "false")).strip().lower() in ("1", "true", "yes", "on"),
-            "updateusername": str(raw.get("updateusername", "false")).strip().lower() in ("1", "true", "yes", "on")}
+            "updateusername": str(raw.get("updateusername", "false")).strip().lower() in ("1", "true", "yes", "on"),
+            "biolink": str(raw.get("biolink", "true")).strip().lower() in ("1", "true", "yes", "on")}
 
 
 def plan_types(n, img_pct, vid_pct):
@@ -1192,7 +1205,7 @@ def cmd_plan(_):
 UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
 MAX_BLOB = 950_000
 PROFILE_TAB = "ProfileSetup"
-PROFILE_HEADERS = ["full_name", "username", "bio_description", "avatar_file", "cover_file", "mega_account", "status", "assigned_to", "assigned_aliases", "og_post_uri", "og_post_cid"]
+PROFILE_HEADERS = ["full_name", "username", "bio_description", "avatar_file", "cover_file", "mega_account", "status", "assigned_to", "assigned_aliases", "og_post_uri", "og_post_cid", "profile_pronouns", "profile_link_uri", "profile_link_url", "profile_link_title"]
 
 
 def http(method, url, body=None, headers=None, raw=False):
@@ -1549,6 +1562,124 @@ def publish_and_pin_og_card(profile_ws, profile_hdr, profile, account, did, pds,
     return post_uri
 
 
+
+def _profile_link_title(description, limit=30):
+    """Create a short, actionable link-pill title from the ProfileSetup description."""
+    source = re.sub(r"\s+", " ", html.unescape(description or "")).strip().lower()
+    choices = [
+        (("wishlist", "wish list"), "View My Wishlist"),
+        (("custom video", "custom videos"), "Get Custom Videos"),
+        (("exclusive", "vip", "premium"), "Unlock Exclusive Content"),
+        (("video", "videos", "vlog", "clips", "watch"), "Watch My Videos"),
+        (("photo", "photos", "picture", "gallery"), "See My Photos"),
+        (("subscribe", "subscription"), "Subscribe for More"),
+        (("message", "chat", "voice note"), "Let's Connect"),
+        (("follow", "updates"), "Follow Along"),
+    ]
+    for keywords, title in choices:
+        if any(word in source for word in keywords):
+            return title[:limit]
+    match = re.search(r"\b(check out|explore|discover|visit|see|watch|join|unlock|access|get)\s+(?:my\s+)?([a-z0-9][a-z0-9 '&-]{2,45})", source)
+    if match:
+        phrase = (match.group(1) + " " + match.group(2)).strip(" .,!?:;-")
+        words = phrase.split()
+        while len(phrase) > limit and len(words) > 1:
+            words.pop()
+            phrase = " ".join(words)
+        return phrase[:limit].title()
+    return "Explore More"
+
+
+def _profile_link_url(raw):
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    if not re.match(r"^[a-z][a-z0-9+.-]*://", value, re.I):
+        value = "https://" + value
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise RuntimeError("Credentials.bio_link must be a valid HTTPS URL")
+    return value
+
+
+def sync_profile_link_record(profile_record, did, pds, auth, profile, account, enabled):
+    """Create/update/remove this workflow's titled app.bsky.actor.link record."""
+    raw_url = pick(account, "bio_link", "profile_link", "website", "link", "url")
+    url = _profile_link_url(raw_url) if enabled and raw_url else ""
+    title = _profile_link_title(pick(profile, "bio_description"))
+    refs = list(profile_record.get("links") or [])
+    tracked_uri = (profile.get("profile_link_uri") or "").strip()
+    managed = None
+    candidates = [tracked_uri] if tracked_uri else [r.get("uri", "") for r in refs]
+    for uri in candidates:
+        if not uri:
+            continue
+        rkey = uri.rstrip("/").rsplit("/", 1)[-1]
+        query = urllib.parse.urlencode({"repo": did, "collection": "app.bsky.actor.link", "rkey": rkey})
+        try:
+            found = http("GET", f"{pds}/xrpc/com.atproto.repo.getRecord?{query}", headers=auth)
+            value = found.get("value") or {}
+            if tracked_uri or (url and value.get("url") == url):
+                managed = {"uri": found.get("uri", uri), "cid": found.get("cid", ""), "value": value}
+                break
+        except RuntimeError as e:
+            log(f"profile link record {uri} could not be read; " + str(e)[:180])
+
+    if not enabled or not url:
+        removed_uri = managed["uri"] if managed and tracked_uri else ""
+        if removed_uri:
+            refs = [r for r in refs if r.get("uri") != removed_uri]
+            profile_record["links"] = refs
+        return {"uri": "", "url": "", "title": "", "removed_uri": removed_uri}
+
+    now = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+    if managed:
+        link_record = dict(managed["value"])
+        changed = link_record.get("url") != url or link_record.get("title") != title
+        link_record.update({"$type": "app.bsky.actor.link", "url": url, "title": title})
+        if not link_record.get("createdAt"):
+            link_record["createdAt"] = now
+        if changed:
+            put = {"repo": did, "collection": "app.bsky.actor.link",
+                   "rkey": managed["uri"].rstrip("/").rsplit("/", 1)[-1],
+                   "record": link_record}
+            if managed.get("cid"):
+                put["swapRecord"] = managed["cid"]
+            saved = http("POST", f"{pds}/xrpc/com.atproto.repo.putRecord", put, headers=auth)
+            managed = {"uri": saved.get("uri", managed["uri"]), "cid": saved.get("cid", ""), "value": link_record}
+        link_ref = {"uri": managed["uri"], "cid": managed.get("cid", "")}
+        refs = [r for r in refs if r.get("uri") != managed["uri"]]
+    else:
+        link_record = {"$type": "app.bsky.actor.link", "url": url, "title": title, "createdAt": now}
+        saved = http("POST", f"{pds}/xrpc/com.atproto.repo.createRecord",
+                     {"repo": did, "collection": "app.bsky.actor.link", "record": link_record}, headers=auth)
+        if not saved.get("uri") or not saved.get("cid"):
+            raise RuntimeError("Bluesky did not return a URI and CID for the profile link")
+        link_ref = {"uri": saved["uri"], "cid": saved["cid"]}
+    refs.append(link_ref)
+    profile_record["links"] = refs
+    return {"uri": link_ref["uri"], "url": url, "title": title, "removed_uri": ""}
+
+
+def save_profile_link_tracking(profile_ws, profile_hdr, profile, link_state):
+    """Persist the workflow-managed profile link identity after API verification."""
+    import gspread
+    fields = {
+        "profile_link_uri": link_state.get("uri", ""),
+        "profile_link_url": link_state.get("url", ""),
+        "profile_link_title": link_state.get("title", ""),
+        "profile_pronouns": "she/her",
+    }
+    updates = []
+    for key, value in fields.items():
+        if key in profile_hdr:
+            updates.append({"range": gspread.utils.rowcol_to_a1(profile["_row"], profile_hdr.index(key) + 1),
+                            "values": [[value]]})
+        profile[key] = value
+    if updates:
+        retry(profile_ws.batch_update, updates, value_input_option="RAW")
+
+
 def set_profile():
     cfg = load_settings()
     if not cfg.get("profile_setup", False):
@@ -1566,9 +1697,20 @@ def set_profile():
         return "failed - no unassigned ProfileSetup row", "", ""
     # ProfileSetup is the durable source of truth if the prior job saved the
     # Bluesky profile but its GitHub artifact/writeback was interrupted.
-    if norm_status(profile.get("status")) == "updated" and profile.get("og_post_uri"):
-        log(f"ProfileSetup row {profile['_row']} already has a completed OG-card post; skipping duplicate publish")
-        return "skipped - profile and OG card already updated", "updated", ""
+    raw_bio_link = pick(account, "bio_link", "profile_link", "website", "link", "url")
+    expected_link = _profile_link_url(raw_bio_link) if cfg.get("biolink", True) and raw_bio_link else ""
+    expected_title = _profile_link_title(pick(profile, "bio_description"))
+    link_state_complete = (
+        (cfg.get("biolink", True) and (not expected_link or (
+            profile.get("profile_link_url", "").strip() == expected_link and
+            profile.get("profile_link_title", "").strip() == expected_title and
+            bool(profile.get("profile_link_uri", "").strip())
+        ))) or (not cfg.get("biolink", True) and not profile.get("profile_link_uri", "").strip())
+    )
+    profile_fields_complete = profile.get("profile_pronouns", "").strip().lower() == "she/her" and link_state_complete
+    if norm_status(profile.get("status")) == "updated" and profile.get("og_post_uri") and profile_fields_complete:
+        log(f"ProfileSetup row {profile['_row']} already has a completed profile, pronouns, link settings and OG card; skipping")
+        return "skipped - profile, pronouns, link and OG card already updated", "updated", ""
     user, password = os.environ.get("BSKY_USER", ""), os.environ.get("BSKY_PASS") or account["password"]
     name, bio = pick(profile, "full_name"), short_profile_bio(pick(profile, "bio_description"))
     avatar, cover, remote_hint = pick(profile, "avatar_file"), pick(profile, "cover_file"), pick(profile, "mega_account")
@@ -1615,6 +1757,12 @@ def set_profile():
             image_errors.append(f"cover: {e}")
     if name: record["displayName"] = name[:64]
     if bio: record["description"] = bio[:256]
+    record["pronouns"] = "she/her"
+    try:
+        link_state = sync_profile_link_record(record, did, pds, auth, profile, account, cfg.get("biolink", True))
+    except Exception as e:
+        mark_profile_row(profile_ws, profile_hdr, profile, user, "retry")
+        return f"failed - prepare profile link: {type(e).__name__}: {e}", "", ""
     body = {"repo": did, "collection": "app.bsky.actor.profile", "rkey": "self", "record": record}
     if swap: body["swapRecord"] = swap
     try:
@@ -1624,7 +1772,8 @@ def set_profile():
         verify_q = urllib.parse.urlencode({"repo": did, "collection": "app.bsky.actor.profile", "rkey": "self"})
         verified = http("GET", f"{pds}/xrpc/com.atproto.repo.getRecord?{verify_q}", headers=auth)["value"]
         expected = {"displayName": (name[:64] if name else None),
-                    "description": (bio[:256] if bio else None)}
+                    "description": (bio[:256] if bio else None),
+                    "pronouns": "she/her"}
         for field, value in expected.items():
             if value is not None and verified.get(field) != value:
                 raise RuntimeError(f"profile verification mismatch for {field}")
@@ -1632,9 +1781,48 @@ def set_profile():
             raise RuntimeError("profile verification failed: avatar blob is missing")
         if cover and not verified.get("banner"):
             raise RuntimeError("profile verification failed: cover blob is missing")
+        verified_links = verified.get("links") or []
+        if link_state.get("uri") and not any(x.get("uri") == link_state["uri"] for x in verified_links):
+            raise RuntimeError("profile verification failed: titled profile link is not attached")
+        if not link_state.get("uri") and link_state.get("removed_uri") and any(
+            x.get("uri") == link_state["removed_uri"] for x in verified_links
+        ):
+            raise RuntimeError("profile verification failed: disabled profile link is still attached")
     except RuntimeError as e:
         mark_profile_row(profile_ws, profile_hdr, profile, user, "retry")
         return f"failed - save/verify profile: {e}", "", ""
+    try:
+        # Verify the standalone link record itself after attaching it to the profile.
+        if link_state.get("uri"):
+            link_rkey = link_state["uri"].rstrip("/").rsplit("/", 1)[-1]
+            link_q = urllib.parse.urlencode({"repo": did, "collection": "app.bsky.actor.link", "rkey": link_rkey})
+            saved_link = http("GET", f"{pds}/xrpc/com.atproto.repo.getRecord?{link_q}", headers=auth)
+            saved_value = saved_link.get("value") or {}
+            if saved_value.get("url") != link_state["url"] or saved_value.get("title") != link_state["title"]:
+                raise RuntimeError("titled profile link record did not verify")
+        import gspread
+        tracking = {
+            "profile_link_uri": link_state.get("uri", ""),
+            "profile_link_url": link_state.get("url", ""),
+            "profile_link_title": link_state.get("title", ""),
+            "profile_pronouns": "she/her",
+        }
+        cells = []
+        for key, value in tracking.items():
+            if key in profile_hdr:
+                cells.append({"range": gspread.utils.rowcol_to_a1(profile["_row"], profile_hdr.index(key) + 1), "values": [[value]]})
+                profile[key] = value
+        if cells:
+            retry(profile_ws.batch_update, cells, value_input_option="RAW")
+        # Remove the old managed link record only after the profile no longer references it.
+        if link_state.get("removed_uri"):
+            old_rkey = link_state["removed_uri"].rstrip("/").rsplit("/", 1)[-1]
+            http("POST", f"{pds}/xrpc/com.atproto.repo.deleteRecord",
+                 {"repo": did, "collection": "app.bsky.actor.link", "rkey": old_rkey}, headers=auth)
+        log("verified pronouns she/her and profile link settings")
+    except Exception as e:
+        mark_profile_row(profile_ws, profile_hdr, profile, user, "retry")
+        return f"failed - verify/save profile link: {type(e).__name__}: {e}", "", ""
     final_handle = ""
     if image_errors:
         mark_profile_row(profile_ws, profile_hdr, profile, user, "retry")
