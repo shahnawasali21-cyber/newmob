@@ -178,6 +178,13 @@ jobs:
             echo "--- fetch session + APK for row $ROW (device $CHOICE) ---"
             rm -f session/bluesky-session.tar.zst
             python3 ops.py fetch --session || { echo "fetch failed for $ROW"; continue; }
+            ARCHIVE_EXISTS=false
+            if [ -s session/bluesky-session.tar.zst ]; then
+              ARCHIVE_EXISTS=true
+              echo "SESSION_ARCHIVE=downloaded ($(stat -c%s session/bluesky-session.tar.zst) bytes)"
+            else
+              echo "SESSION_ARCHIVE=missing; restore will be skipped and the row will remain unchanged"
+            fi
 
             echo "--- boot clean emulator for row $ROW ---"
             export ANDROID_AVD_HOME="$HOME/.android/avd"
@@ -214,7 +221,7 @@ jobs:
             python3 phone.py restore || RESTORE_RC=$?
 
             echo "--- finish row $ROW (restore_rc=$RESTORE_RC) ---"
-            BACKUP_EXISTS="$( [ "$RESTORE_RC" -eq 0 ] && [ -s session/bluesky-session.tar.zst ] && echo true || echo false )" \
+            BACKUP_EXISTS="$ARCHIVE_EXISTS" \
               python3 ops.py finish restore || true
 
             echo "--- kill + wipe emulator for row $ROW ---"
