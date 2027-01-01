@@ -82,7 +82,7 @@ def shot(name):
 def home_shot(name):
     # Use the real emulator display size instead of imposing a handset profile.
     size = adb("shell", "wm", "size")
-    match = re.search(r"(\\d+)x(\\d+)", size)
+    match = re.search(r"(\d+)x(\d+)", size)
     w, h = (int(match.group(1)), int(match.group(2))) if match else (1080, 1920)
     adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
     adb("shell", "input", "keyevent", "82")
@@ -282,7 +282,46 @@ def clean_slot():
     log("slot cleaned: app uninstalled, /sdcard media + app data removed")
 
 
-# ============================================================ install + spoof
+# ============================================================ install
+def record_emulator_info():
+    """Save actual ADB-reported emulator properties for the Google Sheets Devices inventory."""
+    def prop(name):
+        return adb("shell", "getprop", name).strip()
+
+    size_text = adb("shell", "wm", "size")
+    size_match = re.search(r"(\d+)x(\d+)", size_text)
+    width, height = (size_match.group(1), size_match.group(2)) if size_match else ("", "")
+    density_text = adb("shell", "wm", "density")
+    density_match = re.search(r"(?:Physical|Override) density:\s*(\d+)", density_text)
+    sdk = prop("ro.build.version.sdk")
+    build_id = prop("ro.build.display.id")
+    fingerprint = prop("ro.build.fingerprint")
+    avd = os.environ.get("ANDROID_AVD_PROFILE", "pixel_6")
+    info = {
+        "record_type": "runtime_emulator",
+        "device_name": "GitHub Actions Android Emulator",
+        "environment_type": "emulator",
+        "avd_profile": avd,
+        "brand": prop("ro.product.brand"),
+        "manufacturer": prop("ro.product.manufacturer"),
+        "model": prop("ro.product.model"),
+        "build_id": build_id,
+        "build_fingerprint": fingerprint,
+        "product": prop("ro.product.name"),
+        "device_code": prop("ro.product.device"),
+        "android_version": prop("ro.build.version.release"),
+        "android_sdk": sdk,
+        "screen_width": width,
+        "screen_height": height,
+        "density_dpi": density_match.group(1) if density_match else "",
+        "status": "active",
+        "last_seen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "source": "actual Android emulator values read with adb getprop/wm; no overrides applied"
+    }
+    row = os.environ.get("BSKY_ROW", "unknown")
+    ops.write_text(f"results/device-info-{row}.json", json.dumps(info, indent=2))
+    log("recorded actual emulator runtime details for Devices tab (no device properties changed)")
+
 def install_app():
     if not wait_ready():
         raise RuntimeError("emulator not ready")
@@ -301,6 +340,7 @@ def install_app():
     if PKG not in adb("shell", "pm", "list", "packages"):
         raise RuntimeError("Bluesky not installed")
     log("Bluesky installed")
+    record_emulator_info()
     time.sleep(10)
     home_shot("bluesky_installed_icon")
 
