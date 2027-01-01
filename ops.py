@@ -1704,11 +1704,13 @@ def set_profile():
     expected_link = _profile_link_url(raw_bio_link) if cfg.get("biolink", True) and raw_bio_link else ""
     expected_title = _profile_link_title(pick(profile, "bio_description"))
     link_state_complete = (
-        (cfg.get("biolink", True) and (not expected_link or (
-            profile.get("profile_link_url", "").strip() == expected_link and
-            profile.get("profile_link_title", "").strip() == expected_title and
-            bool(profile.get("profile_link_uri", "").strip())
-        ))) or (not cfg.get("biolink", True) and not profile.get("profile_link_uri", "").strip())
+        (cfg.get("biolink", True) and (
+            (expected_link and
+             profile.get("profile_link_url", "").strip() == expected_link and
+             profile.get("profile_link_title", "").strip() == expected_title and
+             bool(profile.get("profile_link_uri", "").strip())
+            ) or (not expected_link and not profile.get("profile_link_uri", "").strip())
+        )) or (not cfg.get("biolink", True) and not profile.get("profile_link_uri", "").strip())
     )
     profile_fields_complete = profile.get("profile_pronouns", "").strip().lower() == "she/her" and link_state_complete
     if norm_status(profile.get("status")) == "updated" and profile.get("og_post_uri") and profile_fields_complete:
