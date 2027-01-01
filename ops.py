@@ -1675,10 +1675,19 @@ def complete_profile_row(final_handle=""):
     if not profile:
         raise RuntimeError(f"reserved ProfileSetup row not found for {account['username']}")
     if final_handle and account_key(final_handle) != account_key(account["username"]):
-        mark_profile_row(profile_ws, profile_hdr, profile, account["username"], "updated", aliases=[final_handle])
+        # Move the ProfileSetup ownership to the real current handle and drop
+        # the stale Credentials handle from the alias list. This keeps the
+        # profile row attached to the renamed account without retaining the
+        # old public username as its current identity.
+        aliases = [x.strip() for x in re.split(r"[|,;]", profile.get("assigned_aliases", "")) if x.strip()]
+        profile["assigned_aliases"] = " | ".join(
+            x for x in aliases
+            if account_key(x) not in (account_key(account["username"]), account_key(final_handle))
+        )
+        mark_profile_row(profile_ws, profile_hdr, profile, final_handle, "updated")
     else:
         mark_profile_row(profile_ws, profile_hdr, profile, account["username"], "updated")
-    log(f"ProfileSetup row {profile['_row']} marked updated after verified Mega1 backup")
+    log(f"ProfileSetup row {profile['_row']} marked updated for current handle {final_handle or account['username']}")
 
 
 # ============================================================ finish / apply
