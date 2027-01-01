@@ -525,7 +525,7 @@ def cmd_row(a):
     if not r:
         die(f"sheet row {a.row} has no username")
     if r["password"]:
-        print(f"::add-mask::{r["password"]}")
+        print("::add-mask::" + r["password"])
     label = _emulator_label(r, a.restore)
     env_set("BSKY_ROW", a.row)
     env_set("BSKY_USER", r["username"])
@@ -557,7 +557,7 @@ def cmd_row_env(a):
     for k, v in vals.items():
         q = str(v).replace("'", "'\"'\"'")
         lines.append(f"export {k}='{q}'")
-    write_text(a.out, "\\n".join(lines) + "\\n")
+    write_text(a.out, "\n".join(lines) + "\n")
     log(f"row {a.row}: wrote env to {a.out} (standard emulator; inventory label={label})")
 
 # ============================================================ commands: Mega fetch
