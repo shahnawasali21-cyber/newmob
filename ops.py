@@ -1629,7 +1629,7 @@ def sync_profile_link_record(profile_record, did, pds, auth, profile, account, e
             log(f"profile link record {uri} could not be read; " + str(e)[:180])
 
     if not enabled or not url:
-        removed_uri = managed["uri"] if managed and tracked_uri else ""
+        removed_uri = tracked_uri
         if removed_uri:
             refs = [r for r in refs if r.get("uri") != removed_uri]
             profile_record["links"] = refs
@@ -1653,6 +1653,10 @@ def sync_profile_link_record(profile_record, did, pds, auth, profile, account, e
         link_ref = {"uri": managed["uri"], "cid": managed.get("cid", "")}
         refs = [r for r in refs if r.get("uri") != managed["uri"]]
     else:
+        # A tracked record may have been deleted remotely; remove its stale ref
+        # before attaching the replacement so the profile never points to both.
+        if tracked_uri:
+            refs = [r for r in refs if r.get("uri") != tracked_uri]
         link_record = {"$type": "app.bsky.actor.link", "url": url, "title": title, "createdAt": now}
         saved = http("POST", f"{pds}/xrpc/com.atproto.repo.createRecord",
                      {"repo": did, "collection": "app.bsky.actor.link", "record": link_record}, headers=auth)
