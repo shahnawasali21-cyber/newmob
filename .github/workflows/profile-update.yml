@@ -58,7 +58,7 @@ jobs:
           curl -fsSL https://rclone.org/install.sh | sudo bash > /dev/null
           pip install -q gspread google-auth pillow
       - name: Load account details
-        run: python3 ops.py row "$ROW" --restore
+        run: python3 ops.py row "$ROW"
       - name: Update profile, publish and pin verified OG card (API; independent of Android session archive)
         run: python3 ops.py finish profile
       - name: Upload result
