@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Emulator-side (adb) part of the Bluesky workflows. Replaces all the old .sh files.
 
-  phone.py login     fresh emulator: install Bluesky -> spoof device -> log in -> save session to session/
-  phone.py restore   fresh emulator: install -> spoof -> restore saved session -> check login (password
+  phone.py login     fresh emulator: install Bluesky -> log in -> save session to session/
+  phone.py restore   fresh emulator: install -> restore saved session -> check login (password
                      re-login if it was signed out) -> post from PostPlan -> save the refreshed session to Mega
 
-Env (set by `ops.py row`): BSKY_USER, BSKY_PASS, DEVICE_*, SCREEN_*.  Also: POST_VIDEOS, MAX_VIDEOS, SAVE_SESSION.
+Env (set by `ops.py row`): BSKY_USER, BSKY_PASS. Also: POST_VIDEOS, MAX_VIDEOS, SAVE_SESSION.
 Never prints the password.
 """
 import base64, glob, hashlib, html, json, os, posixpath, random, re, shutil, subprocess, sys, time
@@ -80,8 +80,10 @@ def shot(name):
 
 
 def home_shot(name):
-    e = os.environ
-    w, h = int(e["SCREEN_W"]), int(e["SCREEN_H"])
+    # Use the real emulator display size instead of imposing a handset profile.
+    size = adb("shell", "wm", "size")
+    match = re.search(r"(\\d+)x(\\d+)", size)
+    w, h = (int(match.group(1)), int(match.group(2))) if match else (1080, 1920)
     adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
     adb("shell", "input", "keyevent", "82")
     adb("shell", "input", "keyevent", "KEYCODE_HOME")
@@ -226,15 +228,6 @@ def tap_xy(x, y):
     adb("shell", "input", "tap", str(int(x)), str(int(y)))
 
 
-def set_geo():
-    lat, lon = os.environ.get("GEO_LAT", "43.6532"), os.environ.get("GEO_LON", "-79.3832")
-    for p in ("ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION"):
-        adb("shell", "pm", "grant", PKG, f"android.permission.{p}")
-    adb("shell", "settings", "put", "secure", "location_mode", "3")
-    rc, out, err = adb_rc("emu", "geo", "fix", lon, lat)
-    log(f"GPS fix set to lat {lat}, lon {lon}" if rc == 0 else f"WARNING: could not set GPS fix: {(err or out)[-120:]}")
-
-
 def launch():
     adb("shell", "monkey", "-p", PKG, "-c", "android.intent.category.LAUNCHER", "1")
 
@@ -310,50 +303,6 @@ def install_app():
     log("Bluesky installed")
     time.sleep(10)
     home_shot("bluesky_installed_icon")
-
-
-def spoof_device():
-    e = os.environ
-    market, model, brand, manuf = e["DEVICE_MARKET"], e["DEVICE_MODEL"], e["DEVICE_BRAND"], e["DEVICE_MANUF"]
-    build, pname, code = e["DEVICE_BUILD"], e["DEVICE_PNAME"], e["DEVICE_CODE"]
-    fp = f"{brand}/{pname}/{code}:13/TP1A.220624.014/{build}:user/release-keys"
-    q = lambda s: re.sub(r"([\\|&])", r"\\\1", s.replace("'", ""))
-    P = r"ro\.product\.([a-z_]+\.)?"
-    subs = [(P + "model", model), (P + "brand", brand), (P + "manufacturer", manuf), (P + "name", pname),
-            (P + "device", code), (P + "marketname", market), (r"ro\.build\.display\.id", build),
-            (r"ro\.build\.fingerprint", fp), (r"ro\.build\.description", f"{pname}-user 13 TP1A.220624.014 {build} release-keys")]
-    sed = " ".join(f"-e 's|^({k})=.*|\\1={q(v)}|'" for k, v in subs)
-    script = (
-        "for f in $(find /system /system_ext /product /vendor /odm -maxdepth 3 -type f -name build.prop 2>/dev/null); do\n"
-        f"  sed -i -E {sed} \"$f\"\n"
-        "done\n"
-        f"grep -q '^ro\\.product\\.marketname=' /system/build.prop || echo 'ro.product.marketname={q(market)}' >> /system/build.prop\n")
-    log(f"spoofing: {market} / {model} / {brand} / {manuf} / build {build}")
-    root()
-    adb("disable-verity")
-    adb("reboot")
-    if not wait_ready():
-        raise RuntimeError("emulator did not come back after disable-verity")
-    root()
-    rc, _, err = adb_rc("remount")
-    if rc != 0:
-        raise RuntimeError("adb remount failed: " + err[-200:])
-    with open("/tmp/patch.sh", "w") as f:
-        f.write(script)
-    adb("push", "/tmp/patch.sh", "/data/local/tmp/patch.sh")
-    adb("shell", "sh", "/data/local/tmp/patch.sh")
-    adb("reboot")
-    if not wait_ready():
-        raise RuntimeError("emulator did not come back after patching build.prop")
-    got = adb("shell", "getprop", "ro.product.model").strip()
-    if got != model:
-        raise RuntimeError(f"model is '{got}', expected '{model}'")
-    log("spoof OK:", got, adb("shell", "getprop", "ro.product.brand").strip(), adb("shell", "getprop", "ro.build.display.id").strip())
-    adb("shell", "wm", "size", f"{e['SCREEN_W']}x{e['SCREEN_H']}")
-    adb("shell", "wm", "density", e["SCREEN_DPI"])
-    if PKG not in adb("shell", "pm", "list", "packages"):
-        raise RuntimeError("Bluesky missing after spoof")
-    home_shot("bluesky_after_spoof")
 
 
 # ============================================================ session pack / restore
@@ -1056,8 +1005,6 @@ def post_all():
 # ============================================================ entry points
 def cmd_login():
     install_app()
-    spoof_device()
-    set_geo()
     if not login("logged_in"):
         return 1
     adb("shell", "am", "force-stop", PKG)
@@ -1075,8 +1022,6 @@ def cmd_restore():
         raise RuntimeError("emulator not ready")
     clean_slot()
     install_app()
-    spoof_device()
-    set_geo()
     session_restore()
     # Prefer the archived session. A fresh emulator does not carry the source
     # device's Android Keystore, so app-private data alone may open signed out.
