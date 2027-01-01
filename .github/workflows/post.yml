@@ -32,7 +32,7 @@ permissions:
 env:
   GEO_LAT: "43.6532"
   GEO_LON: "-79.3832"
-  RCLONE_REMOTE: mega
+  MEGA_BACKUP_REMOTE: mega1
   MEGA_APK_ZIP: blueskyapk/bluesky-backup.zip
   MEGA_BACKUP_DIR: blueskybackup
   MEGA_POST_DIR: postmedia
