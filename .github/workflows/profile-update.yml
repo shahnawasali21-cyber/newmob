@@ -59,13 +59,7 @@ jobs:
           pip install -q gspread google-auth pillow
       - name: Load account details
         run: python3 ops.py row "$ROW" --restore
-      - name: Restore existing session archive from Mega1 (API profile update; no emulator needed)
-        id: session
-        run: python3 ops.py fetch --session --session-only
-      - name: Update profile, publish and pin verified OG card, then upload session archive to Mega1
-        if: steps.session.outcome == 'success' && steps.session.outputs.exists == 'true'
-        env:
-          BACKUP_EXISTS: "true"
+      - name: Update profile, publish and pin verified OG card (API; independent of Android session archive)
         run: python3 ops.py finish profile
       - name: Upload result
         if: always()
