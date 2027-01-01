@@ -504,9 +504,13 @@ def cmd_pending(a):
         log(f"pending failed: {type(e).__name__}: {e}")
         gh_output("rows", "[]")
         sys.exit(1)
-    log(f"{len(rows)} account(s), {len(out)} selected ({a.mode}), {skipped} skipped (confirmed wrong password/email or suspended/taken-down)")
+    group_size = max(1, int(getattr(a, "group_size", 5)))
+    batches = [{"index": i // group_size + 1, "rows": out[i:i + group_size]}
+               for i in range(0, len(out), group_size)]
+    log(f"{len(rows)} account(s), {len(out)} selected ({a.mode}), {len(batches)} batch job(s) of up to {group_size} rows, {skipped} skipped")
     print(json.dumps(out))
     gh_output("rows", json.dumps(out))
+    gh_output("batches", json.dumps(batches))
 
 
 def cmd_groups(a):
@@ -2039,6 +2043,7 @@ def main():
     x = s.add_parser("pending"); x.set_defaults(f=cmd_pending)
     x.add_argument("--mode", default="pending", choices=["pending", "loggedin", "profile"])
     x.add_argument("--limit", type=lambda v: int(v) if str(v).strip().isdigit() else 0, default=0)
+    x.add_argument("--group-size", type=int, default=5)
     x.add_argument("--include-blocked", action="store_true")
     x = s.add_parser("groups"); x.set_defaults(f=cmd_groups)
     x.add_argument("--mode", default="pending", choices=["pending", "loggedin"])
