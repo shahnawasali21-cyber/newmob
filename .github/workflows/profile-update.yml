@@ -20,7 +20,7 @@ env:
   MEGA_BACKUP_REMOTE: mega1
   MEGA_BACKUP_DIR: blueskybackup
   GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
-  SHEET_ID: ${{ secrets.SHEET_ID || '1x1NvDQnNeEnbG-UIuMoPJg0wV4eeZgV1OqhZyWSs9mM' }}
+  SHEET_ID: ${{ secrets.SHEET_ID || '1x1NvDQnEnbG-UIuMoPJg0wV4eeZgV1OqhZyWSs9mM' }}
 
 jobs:
   prepare:
