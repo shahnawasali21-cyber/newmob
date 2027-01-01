@@ -57,7 +57,7 @@ env:
   GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
   # Do not set SKIP_PROFILE_SETUP here: successful logins should run profile setup
   # when Settings.profile_setup is enabled and Credentials.profile_status is not updated.
-  SHEET_ID: ${{ secrets.SHEET_ID || '1x1NvDQnNeEnbG-UIuMoPJg0wV4eeZgV1OqhZyWSs9mM' }}
+  SHEET_ID: ${{ secrets.SHEET_ID || '1x1NvDQnEnbG-UIuMoPJg0wV4eeZgV1OqhZyWSs9mM' }}
 
 jobs:
   prepare:
