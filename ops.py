@@ -385,6 +385,7 @@ def _select_rows(a):
     # profile_status=updated. Include those accounts until their ProfileSetup
     # row has a persisted OG-post URI; completed accounts are not reprocessed.
     profile_rows = profile_sheet()[2] if a.mode == "profile" else []
+    profile_settings = load_settings() if a.mode == "profile" else {}
     out, skipped, seen = [], 0, set()
     for r in rows:
         key = account_key(r["username"])
@@ -400,16 +401,18 @@ def _select_rows(a):
             profile = select_profile(profile_rows, r["username"]) if done else None
             has_og_post = bool(profile and profile.get("og_post_uri"))
             profile_complete = bool(profile and norm_status(profile.get("status")) == "updated")
-            settings = load_settings()
+            settings = profile_settings
             wanted_link = pick(r, "bio_link", "profile_link", "website", "link", "url").strip()
             wanted_title = _profile_link_title(pick(profile or {}, "bio_description"))
             pronouns_missing = bool(profile and profile.get("profile_pronouns", "").strip().lower() != "she/her")
             link_missing = bool(profile and (
-                (settings.get("biolink", True) and wanted_link and
-                 (profile.get("profile_link_url", "").strip() != _profile_link_url(wanted_link) or
-                  profile.get("profile_link_title", "").strip() != wanted_title or
-                  not profile.get("profile_link_uri", "").strip()))
-                or (not settings.get("biolink", True) and profile.get("profile_link_uri", "").strip())
+                (settings.get("biolink", True) and (
+                    (wanted_link and (
+                        profile.get("profile_link_url", "").strip() != _profile_link_url(wanted_link) or
+                        profile.get("profile_link_title", "").strip() != wanted_title or
+                        not profile.get("profile_link_uri", "").strip()
+                    )) or (not wanted_link and profile.get("profile_link_uri", "").strip())
+                )) or (not settings.get("biolink", True) and profile.get("profile_link_uri", "").strip())
             ))
             if done and not (has_og_post and profile_complete and not pronouns_missing and not link_missing):
                 out.append(r["_row"])
