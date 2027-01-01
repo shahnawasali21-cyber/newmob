@@ -29,18 +29,7 @@ on:
         options: ["32", "33", "34", "35"]
       limit:
         description: "Max accounts to process this run (0 = all pending)"
-        type: string
         default: "0"
-      rows_per_job:
-        description: "Accounts processed sequentially by each emulator batch job"
-        type: choice
-        default: "1"
-        options: ["1", "2", "5", "10"]
-      max_parallel:
-        description: "Maximum emulator batch jobs running at the same time"
-        type: choice
-        default: "2"
-        options: ["1", "2", "3", "4", "5", "10"]
       retry_blocked:
         description: "Also retry rows marked wrong password / suspended / 2FA"
         type: boolean
@@ -75,37 +64,41 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       rows: ${{ steps.p.outputs.rows }}
-      batches: ${{ steps.p.outputs.batches }}
     steps:
       - uses: actions/checkout@v4
       - name: List sheet rows that still need a login
         id: p
         env:
           LIMIT: ${{ inputs.limit }}
-          GROUP_SIZE: ${{ inputs.rows_per_job }}
           EXTRA: ${{ inputs.retry_blocked && '--include-blocked' || '' }}
         run: |
           pip install -q gspread google-auth
-          python3 ops.py pending --mode pending --limit "${LIMIT:-0}" --group-size "${GROUP_SIZE:-1}" $EXTRA
+          python3 ops.py pending --mode pending --limit "${LIMIT:-0}" $EXTRA
 
   login:
     needs: prepare
-    if: needs.prepare.outputs.batches != '[]' && needs.prepare.outputs.batches != ''
-    name: Login batch ${{ matrix.batch.index }} (rows ${{ join(matrix.batch.rows, ', ') }})
+    if: needs.prepare.outputs.rows != '[]'
+    name: Login sheet row ${{ matrix.row }}
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 100
     strategy:
       fail-fast: false
-      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      max-parallel: 20
       matrix:
-        batch: ${{ fromJSON(needs.prepare.outputs.batches) }}
+        row: ${{ fromJSON(needs.prepare.outputs.rows) }}
     env:
-      ROWS_JSON: ${{ toJSON(matrix.batch.rows) }}
+      ROW: ${{ matrix.row }}
       INPUT_DEVICE: ${{ inputs.device }}
       BUILD_OVERRIDE: ${{ inputs.build_number }}
       RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Load account row + pick device
+        id: row
+        run: |
+          pip install -q gspread google-auth
+          python3 ops.py row "$ROW" --device "$INPUT_DEVICE"
 
       - name: Enable KVM
         run: |
@@ -130,7 +123,7 @@ jobs:
             ${{ env.ANDROID_HOME }}/system-images/android-${{ inputs.api_level }}/google_apis/x86_64
           key: android-sdk-emulator-${{ runner.os }}-${{ inputs.api_level }}-google-apis-x86_64-v1
 
-      - name: Emulator - process every account in this batch sequentially
+      - name: Emulator - install Bluesky, spoof device, log in, save session
         id: emu
         continue-on-error: true
         uses: reactivecircus/android-emulator-runner@v2
@@ -146,35 +139,17 @@ jobs:
           pre-emulator-launch-script: python3 ops.py patch-avd
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot-save -wipe-data -writable-system
           disable-animations: true
-          script: |
-            set +e
-            for row in $(echo "$ROWS_JSON" | jq -r '.[]'); do
-              echo "::group::Login for Credentials row $row"
-              python3 ops.py row-env "$row" --device "$INPUT_DEVICE" --out /tmp/row.env
-              if [ $? -eq 0 ]; then
-                set -a
-                source /tmp/row.env
-                set +a
-                adb shell pm clear xyz.blueskyweb.app >/dev/null 2>&1
-                python3 phone.py login
-                login_rc=$?
-                python3 ops.py finish login
-                finish_rc=$?
-                if [ "$login_rc" -ne 0 ] || [ "$finish_rc" -ne 0 ]; then
-                  echo "Row $row failed; continuing with next account"
-                fi
-              else
-                echo "Could not load row $row; continuing"
-              fi
-              echo "::endgroup::"
-            done
-            exit 0
+          script: python3 phone.py login
+
+      - name: Profile + upload session to Mega + write result
+        if: always() && steps.row.outcome == 'success'
+        run: python3 ops.py finish login
 
       - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: shots-batch-${{ matrix.batch.index }}
+          name: shots-${{ matrix.row }}
           path: screenshots/
           if-no-files-found: warn
           retention-days: 7
@@ -183,14 +158,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: result-batch-${{ matrix.batch.index }}
+          name: result-${{ matrix.row }}
           path: results/
           if-no-files-found: warn
           retention-days: 1
 
   update-sheet:
     needs: [prepare, login]
-    if: always() && needs.prepare.outputs.batches != '[]' && needs.prepare.outputs.batches != ''
+    if: always() && needs.prepare.outputs.rows != '[]'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
