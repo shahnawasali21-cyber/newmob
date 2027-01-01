@@ -5,11 +5,10 @@ phone.py (emulator side, adb) imports this file. Nothing here needs adb.
 Commands (all run from the repo root):
   pending --mode pending|loggedin [--limit N] [--include-blocked]   -> JSON list of sheet row numbers
   groups  --mode pending|loggedin [--limit N] [--group-size N] [--include-blocked] -> JSON list of groups
-  row ROW [--device NAME] [--restore]    load one account row + pick device, exports env for later steps
-  row-env ROW --out FILE [--device NAME] [--restore]  same as row, writes a bash-sourceable env file
+  row ROW [--restore]    load one account row and export its stable emulator label
+  row-env ROW --out FILE [--restore]  same as row, writes a bash-sourceable env file
   fetch [--session]                      download the Bluesky APK zip (and this account's session) from Mega
   plan                                   print Settings + open image/video counts of the PostPlan tab
-  patch-avd                              apply the chosen device name/screen to the AVD config
   finish login|restore                   profile + session upload (login) and write results/result-<row>.json
   apply [DIR]                            write the results/*.json files back to the Credentials tab
 
@@ -26,24 +25,8 @@ SESSION = "session/bluesky-session.tar.zst"
 SHOTS = "screenshots"
 RCLONE_CONF = os.path.expanduser("~/.config/rclone/rclone.conf")
 
-# market name, model, brand, manufacturer, build id, product name, device code, width, height, dpi
-DEVICES = {
-    "Infinix Smart 8 Plus":     ("Infinix Smart 8 Plus", "Infinix Smart 8 Plus", "Infinix", "INFINIX", "X6526-H894A-U-GL-240115V1", "X6526-GL", "Infinix-X6526", 720, 1612, 270),
-    "Infinix Hot 40 Pro":       ("Infinix Hot 40 Pro", "Infinix Hot 40 Pro", "Infinix", "INFINIX", "X6837-H8917ABCD-U-GL-240102V1", "X6837-GL", "Infinix-X6837", 1080, 2460, 400),
-    "Infinix Note 30":          ("Infinix Note 30", "Infinix Note 30", "Infinix", "INFINIX", "X6833B-H8915-U-GL-231010V1", "X6833B-GL", "Infinix-X6833B", 1080, 2460, 400),
-    "Samsung Galaxy S24 Ultra": ("Galaxy S24 Ultra", "SM-S928B", "samsung", "samsung", "UP1A.231005.007.S928BXXU1AXBA", "e3qxxx", "e3q", 1080, 2340, 420),
-    "Samsung Galaxy S23":       ("Galaxy S23", "SM-S911B", "samsung", "samsung", "TP1A.220624.014.S911BXXU2BWLA", "dm1qxxx", "dm1q", 1080, 2340, 420),
-    "Samsung Galaxy A54 5G":    ("Galaxy A54 5G", "SM-A546E", "samsung", "samsung", "TP1A.220624.014.A546EXXU5CXA1", "a54xnsxx", "a54x", 1080, 2340, 400),
-    "Samsung Galaxy A15":       ("Galaxy A15", "SM-A155F", "samsung", "samsung", "UP1A.231005.007.A155FXXU2AXB1", "a15xx", "a15", 1080, 2340, 400),
-    "Samsung Galaxy M34 5G":    ("Galaxy M34 5G", "SM-M346B", "samsung", "samsung", "TP1A.220624.014.M346BXXU3AWK1", "m34xnsxx", "m34x", 1080, 2340, 400),
-    "vivo V29":                 ("vivo V29", "V2250", "vivo", "vivo", "V2250_A_1.9.12.1", "V2250", "V2250", 1080, 2400, 400),
-    "vivo V27":                 ("vivo V27", "V2231", "vivo", "vivo", "V2231_A_1.8.6.3", "V2231", "V2231", 1080, 2400, 400),
-    "vivo Y36":                 ("vivo Y36", "V2247", "vivo", "vivo", "V2247_A_1.5.10.2", "V2247", "V2247", 1080, 2408, 400),
-    "vivo Y27":                 ("vivo Y27", "V2249", "vivo", "vivo", "V2249_A_1.4.8.1", "V2249", "V2249", 1080, 2388, 400),
-    "vivo X90 Pro":             ("vivo X90 Pro", "V2242", "vivo", "vivo", "V2242_A_1.9.7.4", "V2242", "V2242", 1080, 2400, 420),
-}
-DEVICE_VARS = ["DEVICE_MARKET", "DEVICE_MODEL", "DEVICE_BRAND", "DEVICE_MANUF", "DEVICE_BUILD",
-               "DEVICE_PNAME", "DEVICE_CODE", "SCREEN_W", "SCREEN_H", "SCREEN_DPI"]
+# Stock emulator only. The sheet label is retained for reporting and legacy archive names.
+DEFAULT_EMULATOR_LABEL = "Android Emulator (Pixel 6)"
 
 
 def log(*a):
@@ -528,70 +511,54 @@ def cmd_groups(a):
     gh_output("groups", json.dumps(groups))
 
 
+def _emulator_label(row, restore=False):
+    """Keep a sheet label for reporting/legacy archive names; never alter device identity."""
+    label = (row.get("device") or "").strip()
+    if not label and restore:
+        die("Credentials.device is blank; cannot determine the legacy Mega session archive filename")
+    return label or DEFAULT_EMULATOR_LABEL
+
+
 def cmd_row(a):
     _, _, rows = accounts()
     r = next((x for x in rows if x["_row"] == a.row), None)
     if not r:
         die(f"sheet row {a.row} has no username")
     if r["password"]:
-        print(f"::add-mask::{r['password']}")
-    dev = r["device"]
-    if dev not in DEVICES:
-        if a.restore:
-            die(f"row {a.row}: no valid device in the sheet, cannot find its session backup")
-        if dev:
-            log(f"WARNING: unknown device '{dev}' in the sheet, choosing another")
-        dev = a.device if a.device in DEVICES else random.choice(list(DEVICES))
-    p = list(DEVICES[dev])
-    if os.environ.get("BUILD_OVERRIDE", "").strip():
-        p[4] = os.environ["BUILD_OVERRIDE"].strip()
+        print(f"::add-mask::{r["password"]}")
+    label = _emulator_label(r, a.restore)
     env_set("BSKY_ROW", a.row)
     env_set("BSKY_USER", r["username"])
     env_set("BSKY_LINK", pick(r, "bio_link", "profile_link", "website", "link", "url"))
     env_set("BSKY_HASHTAGS", pick(r, "hashtags", "tags", "tag"))
     env_set("BSKY_PASS", r["password"])
-    env_set("CHOICE", dev)
-    for k, v in zip(DEVICE_VARS, p):
-        env_set(k, v)
-    log(f"row {a.row}: status='{r['status']}' device='{dev}' (build {p[4]})")
+    env_set("CHOICE", label)
+    log(f"row {a.row}: status='{r['status']}' using standard Android emulator; inventory label='{label}'")
 
 
 def cmd_row_env(a):
-    """Like `row`, but writes a KEY=VALUE file to --out for `source` inside a loop."""
+    """Like row, but writes a KEY=VALUE file to --out for source inside a loop."""
     _, _, rows = accounts()
     r = next((x for x in rows if x["_row"] == a.row), None)
     if not r:
         die(f"sheet row {a.row} has no username")
-    dev = r["device"]
-    if dev not in DEVICES:
-        if a.restore:
-            die(f"row {a.row}: no valid device in the sheet, cannot find its session backup")
-        if dev:
-            log(f"WARNING: unknown device '{dev}' in the sheet, choosing another")
-        dev = a.device if a.device in DEVICES else random.choice(list(DEVICES))
-    p = list(DEVICES[dev])
-    if os.environ.get("BUILD_OVERRIDE", "").strip():
-        p[4] = os.environ["BUILD_OVERRIDE"].strip()
+    label = _emulator_label(r, a.restore)
     vals = {
         "BSKY_ROW": a.row,
         "BSKY_USER": r["username"],
         "BSKY_PASS": r["password"],
         "BSKY_LINK": pick(r, "bio_link", "profile_link", "website", "link", "url"),
         "BSKY_HASHTAGS": pick(r, "hashtags", "tags", "tag"),
-        # Compute this in the row-env process so phone.py receives it in the
-        # same shell step (GITHUB_ENV only affects later workflow steps).
         "MEGA_BACKUP_REMOTE": os.environ.get("MEGA_BACKUP_REMOTE", "mega1"),
-        "BACKUP_NAME": f"{dev} - {re.sub(r'[^A-Za-z0-9._@-]', '_', r['username'])}.session.tar.zst",
-        "CHOICE": dev,
-        **dict(zip(DEVICE_VARS, p)),
+        "BACKUP_NAME": f"{label} - {re.sub(r'[^A-Za-z0-9._@-]', '_', r['username'])}.session.tar.zst",
+        "CHOICE": label,
     }
     lines = []
     for k, v in vals.items():
         q = str(v).replace("'", "'\"'\"'")
         lines.append(f"export {k}='{q}'")
-    write_text(a.out, "\n".join(lines) + "\n")
-    log(f"row {a.row}: wrote env to {a.out} (device={dev}, build {p[4]})")
-
+    write_text(a.out, "\\n".join(lines) + "\\n")
+    log(f"row {a.row}: wrote env to {a.out} (standard emulator; inventory label={label})")
 
 # ============================================================ commands: Mega fetch
 def cmd_fetch(a):
@@ -2025,18 +1992,6 @@ def cmd_apply(a):
     log(f"{len(cells)} cell(s) written to the Credentials tab")
 
 
-def cmd_patch_avd(_):
-    cfg = os.path.expanduser("~/.android/avd/test.avd/config.ini")
-    if not os.path.exists(cfg):
-        return log(f"AVD config not found: {cfg}")
-    e = os.environ
-    want = {"hw.device.manufacturer": e["DEVICE_MANUF"], "hw.device.name": e["DEVICE_MARKET"],
-            "hw.lcd.width": e["SCREEN_W"], "hw.lcd.height": e["SCREEN_H"], "hw.lcd.density": e["SCREEN_DPI"]}
-    lines = [l for l in read_text(cfg).splitlines() if l.split("=", 1)[0] not in want]
-    write_text(cfg, "\n".join(lines + [f"{k}={v}" for k, v in want.items()]) + "\n")
-    log("patched AVD config: " + ", ".join(f"{k}={v}" for k, v in want.items()))
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     s = p.add_subparsers(dest="cmd", required=True)
@@ -2051,13 +2006,11 @@ def main():
     x.add_argument("--group-size", type=int, default=3)
     x.add_argument("--include-blocked", action="store_true")
     x = s.add_parser("row"); x.set_defaults(f=cmd_row)
-    x.add_argument("row", type=int); x.add_argument("--device", default="random"); x.add_argument("--restore", action="store_true")
+    x.add_argument("row", type=int); x.add_argument("--restore", action="store_true")
     x = s.add_parser("row-env"); x.set_defaults(f=cmd_row_env)
-    x.add_argument("row", type=int); x.add_argument("--device", default="random")
-    x.add_argument("--restore", action="store_true"); x.add_argument("--out", required=True)
+    x.add_argument("row", type=int); x.add_argument("--restore", action="store_true"); x.add_argument("--out", required=True)
     x = s.add_parser("fetch"); x.set_defaults(f=cmd_fetch); x.add_argument("--session", action="store_true"); x.add_argument("--session-only", action="store_true")
     s.add_parser("plan").set_defaults(f=cmd_plan)
-    s.add_parser("patch-avd").set_defaults(f=cmd_patch_avd)
     x = s.add_parser("finish"); x.set_defaults(f=cmd_finish); x.add_argument("mode", choices=["login", "restore", "profile"])
     x = s.add_parser("apply"); x.set_defaults(f=cmd_apply); x.add_argument("dir", nargs="?", default="results")
     a = p.parse_args()
