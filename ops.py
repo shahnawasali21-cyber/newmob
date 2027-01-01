@@ -1665,7 +1665,7 @@ def set_profile():
 
 
 def complete_profile_row(final_handle=""):
-    """Mark the reserved ProfileSetup row complete only after Mega1 verification."""
+    """Mark the reserved ProfileSetup row complete after profile/OG verification."""
     _, _, credential_rows = accounts()
     account = my_row(credential_rows)
     if not account:
