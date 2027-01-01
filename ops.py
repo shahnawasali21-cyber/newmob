@@ -1718,8 +1718,10 @@ def cmd_finish(a):
             return log("session archive was downloaded, but emulator restore/login verification produced no status; leaving this row unchanged")
         return write_result(status)
     if a.mode == "profile":
-        if os.environ.get("BACKUP_EXISTS") == "false":
-            return write_result("logged in", "")
+        # Profile updates use the authenticated AT Protocol API and do not depend
+        # on an Android app-private session archive. A missing/expired Mega
+        # archive must never prevent display name, bio, avatar, cover, handle,
+        # or OG-card work from running.
         try:
             profile_result, profile_mark, final_handle = set_profile()
         except Exception as e:
@@ -1728,19 +1730,19 @@ def cmd_finish(a):
         log("profile-only: " + profile_result)
         if final_handle:
             env_set("BSKY_FINAL_USER", final_handle)
+            log("FINAL_BSKY_USERNAME=" + final_handle)
         if profile_mark == "updated":
-            backup_error = upload_backup()
-            if backup_error:
+            # set_profile verifies the profile record, OG-card record, and pin
+            # before returning updated. Complete the ProfileSetup reservation
+            # here; re-uploading a stale Android archive is neither required nor
+            # a valid proof of the API profile update.
+            try:
+                complete_profile_row(final_handle)
+            except Exception as e:
                 profile_mark = ""
-                log("profile saved but Mega1 backup verification failed: " + backup_error)
-            else:
-                try:
-                    complete_profile_row(final_handle)
-                except Exception as e:
-                    profile_mark = ""
-                    log(f"profile saved and backup verified, but ProfileSetup completion failed: {e}")
+                log(f"profile was updated, but ProfileSetup completion failed: {e}")
         else:
-            log("profile was not marked updated; existing Mega backup was left unchanged")
+            log("profile was not marked updated; inspect profile_status.txt for the exact failed/skipped step")
         return write_result("logged in", profile_mark)
     final = status or "failed - emulator error"
     profile_mark = ""
@@ -1756,7 +1758,22 @@ def cmd_finish(a):
                 p, profile_mark = f"failed - {type(e).__name__}: {e}", ""
         write_text(f"{SHOTS}/profile_status.txt", p)
         log("profile: " + p)
-        final = upload_backup() or final
+        backup_error = upload_backup()
+        if backup_error:
+            final = backup_error
+            if profile_mark == "updated":
+                profile_mark = ""
+                log("profile changes verified, but login workflow did not verify the Mega1 session backup; ProfileSetup remains retryable")
+        else:
+            final = final or "logged in"
+            if profile_mark == "updated":
+                try:
+                    complete_profile_row(final_handle)
+                except Exception as e:
+                    profile_mark = ""
+                    log(f"profile updated and session backup verified, but ProfileSetup completion failed: {e}")
+        if final_handle:
+            log("FINAL_BSKY_USERNAME=" + final_handle)
     log("final status for row: " + final)
     write_result(final, profile_mark)
 
