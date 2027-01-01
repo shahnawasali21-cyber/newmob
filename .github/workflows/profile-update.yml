@@ -5,7 +5,18 @@ on:
     inputs:
       limit:
         description: "Max logged-in accounts to update (0 = all needing profile setup)"
+        type: string
         default: "0"
+      rows_per_job:
+        description: "Accounts processed sequentially by each matrix job"
+        type: choice
+        default: "5"
+        options: ["1", "5", "10", "20"]
+      max_parallel:
+        description: "Maximum batch jobs running at the same time"
+        type: choice
+        default: "2"
+        options: ["1", "2", "4", "5", "10", "20"]
 
 # Serialize every run of this workflow, including prepare and sheet writeback.
 # Keep the active run alive when another manual run is started.
@@ -27,29 +38,31 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       rows: ${{ steps.p.outputs.rows }}
+      batches: ${{ steps.p.outputs.batches }}
     steps:
       - uses: actions/checkout@v4
       - name: Select logged-in accounts that still need profile setup
         id: p
         env:
           LIMIT: ${{ inputs.limit }}
+          GROUP_SIZE: ${{ inputs.rows_per_job }}
         run: |
           pip install -q gspread google-auth
-          python3 ops.py pending --mode profile --limit "${LIMIT:-0}"
+          python3 ops.py pending --mode profile --limit "${LIMIT:-0}" --group-size "${GROUP_SIZE:-5}"
 
   update-profile:
     needs: prepare
-    if: needs.prepare.outputs.rows != '[]' && needs.prepare.outputs.rows != ''
-    name: Update profile for sheet row ${{ matrix.row }}
+    if: needs.prepare.outputs.batches != '[]' && needs.prepare.outputs.batches != ''
+    name: Profile batch ${{ matrix.batch.index }} (rows ${{ join(matrix.batch.rows, ', ') }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
       matrix:
-        row: ${{ fromJSON(needs.prepare.outputs.rows) }}
+        batch: ${{ fromJSON(needs.prepare.outputs.batches) }}
     env:
-      ROW: ${{ matrix.row }}
+      ROWS_JSON: ${{ toJSON(matrix.batch.rows) }}
       RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
     steps:
       - uses: actions/checkout@v4
@@ -57,22 +70,40 @@ jobs:
         run: |
           curl -fsSL https://rclone.org/install.sh | sudo bash > /dev/null
           pip install -q gspread google-auth pillow
-      - name: Load account details
-        run: python3 ops.py row "$ROW"
-      - name: Update profile, publish and pin verified OG card (API; independent of Android session archive)
-        run: python3 ops.py finish profile
+      - name: Process each account in this batch
+        env:
+          GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
+          SHEET_ID: ${{ secrets.SHEET_ID || '1x1NvDQnEnbG-UIuMoPJg0wV4eeZgV1OqhZyWSs9mM' }}
+        run: |
+          set +e
+          for row in $(echo "$ROWS_JSON" | jq -r '.[]'); do
+            echo "::group::Profile setup for Credentials row $row"
+            python3 ops.py row-env "$row" --out /tmp/row.env
+            if [ $? -eq 0 ]; then
+              set -a
+              source /tmp/row.env
+              set +a
+              python3 ops.py finish profile
+              result=$?
+            else
+              result=$?
+            fi
+            echo "::endgroup::"
+            if [ "$result" -ne 0 ]; then echo "Row $row failed (continuing batch)"; fi
+          done
+          exit 0
       - name: Upload result
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: result-${{ matrix.row }}
+          name: result-batch-${{ matrix.batch.index }}
           path: results/
           if-no-files-found: ignore
           retention-days: 1
 
   update-sheet:
     needs: [prepare, update-profile]
-    if: always() && needs.prepare.outputs.rows != '[]' && needs.prepare.outputs.rows != ''
+    if: always() && needs.prepare.outputs.batches != '[]' && needs.prepare.outputs.batches != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
