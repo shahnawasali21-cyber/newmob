@@ -586,11 +586,11 @@ def cmd_fetch(a):
         have = r.stdout.splitlines() if r.returncode == 0 else []
         log(f"backups in {BACKUP_DIR}/: {have or '(none)'}")
         if name not in have:
-            log(f"no backup named '{name}'")
+            log(f"no backup named '{name}' on backup remote '{backup_remote}'; continuing to download the APK")
             gh_output("exists", "false")
-            return
-        gh_output("exists", "true")
-        mega_get(f"{BACKUP_DIR}/{name}", SESSION, backup_remote)
+        else:
+            gh_output("exists", "true")
+            mega_get(f"{BACKUP_DIR}/{name}", SESSION, backup_remote)
     if getattr(a, "session_only", False):
         if not a.session:
             die("--session-only requires --session")
@@ -1712,10 +1712,10 @@ def cmd_finish(a):
     print(f"login status: {status or '<none>'} | reason: {read_text(SHOTS + '/login_reason.txt', '<none>')}")
     if a.mode == "restore":
         if os.environ.get("BACKUP_EXISTS") == "false":
-            log("no saved Mega1 session exists; leaving the Credentials status unchanged and refusing a fresh login")
+            log("no session archive was downloaded from the configured backup remote; leaving the Credentials status unchanged")
             return
         if not status:
-            return log("emulator/infrastructure problem - leaving this row unchanged")
+            return log("session archive was downloaded, but emulator restore/login verification produced no status; leaving this row unchanged")
         return write_result(status)
     if a.mode == "profile":
         if os.environ.get("BACKUP_EXISTS") == "false":
