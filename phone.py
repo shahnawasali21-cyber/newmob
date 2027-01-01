@@ -302,6 +302,7 @@ def record_emulator_info():
         "device_name": "GitHub Actions Android Emulator",
         "environment_type": "emulator",
         "avd_profile": avd,
+        "device_key": "|".join((avd, sdk, build_id, fingerprint)),
         "brand": prop("ro.product.brand"),
         "manufacturer": prop("ro.product.manufacturer"),
         "model": prop("ro.product.model"),
