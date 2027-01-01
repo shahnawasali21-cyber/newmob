@@ -64,11 +64,12 @@ jobs:
         row: ${{ fromJSON(needs.prepare.outputs.rows) }}
     env:
       ROW: ${{ matrix.row }}
+      ANDROID_AVD_PROFILE: pixel_6
       RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Load account row + pick device
+      - name: Load account row + preserve emulator inventory label
         id: row
         run: |
           pip install -q gspread google-auth
@@ -110,7 +111,7 @@ jobs:
           ram-size: 2048M
           disk-size: 8G
           emulator-boot-timeout: 600
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot-save -wipe-data -writable-system
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot-save -wipe-data
           disable-animations: true
           script: python3 phone.py login
 
@@ -148,7 +149,7 @@ jobs:
           pattern: result-*
           path: results
           merge-multiple: true
-      - name: Write results to the Credentials tab (status + device + profile_status)
+      - name: Write account results to Credentials and actual emulator details to Devices
         run: |
           pip install -q gspread google-auth
           python3 ops.py apply results
