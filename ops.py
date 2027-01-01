@@ -1654,7 +1654,11 @@ def set_profile():
         og_uri = publish_and_pin_og_card(profile_ws, profile_hdr, profile, account, did, pds, auth, verified)
     except Exception as e:
         mark_profile_row(profile_ws, profile_hdr, profile, user, "retry")
-        return f"failed - OG-card publish/pin: {type(e).__name__}: {e}", "", ""
+        # The handle may already have changed successfully before OG-card
+        # publication failed. Return it so the result artifact still writes
+        # the real current handle back to Credentials instead of leaving the
+        # stale old username in the sheet.
+        return f"failed - OG-card publish/pin: {type(e).__name__}: {e}", "", final_handle
     # Keep the ProfileSetup row in_progress until the Mega1 backup has been
     # uploaded and size-verified by cmd_finish.
     return "profile saved; OG card published and pinned: " + og_uri, "updated", final_handle
