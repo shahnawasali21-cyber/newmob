@@ -560,6 +560,10 @@ def cmd_row_env(a):
         "BSKY_PASS": r["password"],
         "BSKY_LINK": pick(r, "bio_link", "profile_link", "website", "link", "url"),
         "BSKY_HASHTAGS": pick(r, "hashtags", "tags", "tag"),
+        # Compute this in the row-env process so phone.py receives it in the
+        # same shell step (GITHUB_ENV only affects later workflow steps).
+        "MEGA_BACKUP_REMOTE": os.environ.get("MEGA_BACKUP_REMOTE", "mega1"),
+        "BACKUP_NAME": f"{dev} - {re.sub(r'[^A-Za-z0-9._@-]', '_', r['username'])}.session.tar.zst",
         "CHOICE": dev,
         **dict(zip(DEVICE_VARS, p)),
     }
@@ -1708,7 +1712,8 @@ def cmd_finish(a):
     print(f"login status: {status or '<none>'} | reason: {read_text(SHOTS + '/login_reason.txt', '<none>')}")
     if a.mode == "restore":
         if os.environ.get("BACKUP_EXISTS") == "false":
-            return write_result("failed")
+            log("no saved Mega1 session exists; leaving the Credentials status unchanged and refusing a fresh login")
+            return
         if not status:
             return log("emulator/infrastructure problem - leaving this row unchanged")
         return write_result(status)
