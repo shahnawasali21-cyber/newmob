@@ -1083,11 +1083,22 @@ def cmd_restore():
     # In that case, recover with the Credentials sheet and then refresh the
     # portable backup only after the app confirms the account is logged in.
     ok = login("restored_logged_in", stop_if_signed_out=False)
-    log("restored-session/login check:", ops.read_text(f"{OUT}/login_reason.txt"))
+    login_reason = ops.read_text(f"{OUT}/login_reason.txt")
+    log("restored-session/login check:", login_reason)
     if ok and os.environ.get("POST_VIDEOS", "true") == "true":
         post_all()
     if ok and os.environ.get("SAVE_SESSION", "true") == "true":
-        session_save_back()
+        # A fresh password login proves that the Credentials work, not that the
+        # downloaded archive was portable. Only promote a new Mega archive when
+        # this clean emulator actually opened the restored session without typing
+        # the password. Keep the existing active archive untouched otherwise.
+        restored_session = "already logged in (session restored)" in login_reason.lower()
+        if restored_session:
+            log("RESTORE_VERIFIED: saved session opened as logged in; refreshing Mega backup")
+            session_save_back()
+        else:
+            log("RESTORE_NOT_PORTABLE: Credentials login recovered this run, but the downloaded archive did not authenticate. "
+                "Keeping the existing Mega1 active backup unchanged; refusing to promote an unverified replacement.")
     adb("shell", "am", "force-stop", PKG)
     return 0 if ok else 1
 
