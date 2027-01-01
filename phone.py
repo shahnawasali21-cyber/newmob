@@ -1080,8 +1080,8 @@ def cmd_restore():
     session_restore()
     # Prefer the archived session. A fresh emulator does not carry the source
     # device's Android Keystore, so app-private data alone may open signed out.
-    # In that case, recover with the Credentials sheet and then refresh the
-    # portable backup only after the app confirms the account is logged in.
+    # Recover with Credentials when necessary, but do not treat that fresh login
+    # as proof that the archived session is portable or replace the active backup.
     ok = login("restored_logged_in", stop_if_signed_out=False)
     login_reason = ops.read_text(f"{OUT}/login_reason.txt")
     log("restored-session/login check:", login_reason)
