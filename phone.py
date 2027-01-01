@@ -1078,10 +1078,12 @@ def cmd_restore():
     spoof_device()
     set_geo()
     session_restore()
-    # Restore-only policy: verify the restored session, but never type
-    # credentials or create a fresh login in this workflow.
-    ok = login("restored_logged_in", stop_if_signed_out=True)
-    log("session check:", ops.read_text(f"{OUT}/login_reason.txt"))
+    # Prefer the archived session. A fresh emulator does not carry the source
+    # device's Android Keystore, so app-private data alone may open signed out.
+    # In that case, recover with the Credentials sheet and then refresh the
+    # portable backup only after the app confirms the account is logged in.
+    ok = login("restored_logged_in", stop_if_signed_out=False)
+    log("restored-session/login check:", ops.read_text(f"{OUT}/login_reason.txt"))
     if ok and os.environ.get("POST_VIDEOS", "true") == "true":
         post_all()
     if ok and os.environ.get("SAVE_SESSION", "true") == "true":
