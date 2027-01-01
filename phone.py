@@ -1078,7 +1078,9 @@ def cmd_restore():
     spoof_device()
     set_geo()
     session_restore()
-    ok = login("restored_logged_in", stop_if_signed_out=False)
+    # Restore-only policy: verify the restored session, but never type
+    # credentials or create a fresh login in this workflow.
+    ok = login("restored_logged_in", stop_if_signed_out=True)
     log("session check:", ops.read_text(f"{OUT}/login_reason.txt"))
     if ok and os.environ.get("POST_VIDEOS", "true") == "true":
         post_all()
