@@ -377,6 +377,7 @@ def devices_from_rows(vals):
         return {}, []
     hdr = [canon(h) for h in vals[0]]
     devices, enabled = {}, []
+    dupes, disabled_n = [], 0
     for n, r in enumerate(vals[1:], 2):
         d = {}
         for h, v in zip(hdr, r):
@@ -414,13 +415,18 @@ def devices_from_rows(vals):
             log(f"Devices row {n} '{name}' skipped, width/height/dpi must be positive")
             continue
         if name in devices:
-            log(f"Devices tab duplicate name '{name}' on row {n}; keeping the first row")
+            dupes.append(n)
             continue
         devices[name] = [market, model, brand, manuf, build, pname, code, str(width_i), str(height_i), str(dpi_i)]
         if disabled:
-            log(f"Devices row {n}: '{name}' is disabled for new random picks; existing accounts can still use it")
+            disabled_n += 1
         else:
             enabled.append(name)
+    if dupes:
+        log(f"Devices tab: ignored {len(dupes)} duplicate row(s), starting at sheet row {dupes[0]}. "
+            "The first row for each name is kept. Delete the repeated block on the Devices tab to clear this.")
+    if disabled_n:
+        log(f"Devices tab: {disabled_n} row(s) disabled for new random picks; saved accounts can still use them")
     return devices, enabled
 
 
@@ -441,7 +447,7 @@ def sheet_devices():
             "name, model, brand, manufacturer, build, product, code, width, height, dpi "
             "(market is optional and defaults to name)."
         )
-    log(f"Devices tab: {len(devices)} profile(s), {len(enabled)} enabled for random login — {', '.join(devices)}")
+    log(f"Devices tab: {len(devices)} profile(s), {len(enabled)} enabled for random login")
     return devices, enabled
 
 
