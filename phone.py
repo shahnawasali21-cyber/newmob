@@ -228,6 +228,60 @@ def tap_xy(x, y):
     adb("shell", "input", "tap", str(int(x)), str(int(y)))
 
 
+def set_geo():
+    """Fake GPS used to pass Bluesky's age-assurance wall (Toronto).
+
+    Does not change device build properties. The Devices tab still only
+    supplies the account's device name; this only sets emulator location
+    and grants location permission so "update your approximate location" works.
+    """
+    lat = os.environ.get("GEO_LAT", "43.6532")
+    lon = os.environ.get("GEO_LON", "-79.3832")
+    for perm in ("ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION"):
+        adb("shell", "pm", "grant", PKG, f"android.permission.{perm}")
+    adb("shell", "settings", "put", "secure", "location_mode", "3")
+    adb("shell", "settings", "put", "secure", "location_providers_allowed", "+gps,network")
+    rc, out, err = adb_rc("emu", "geo", "fix", lon, lat)
+    if rc != 0:
+        rc, out, err = adb_rc("emu", "geo", "fix", lon, lat, "0")
+    log(f"GPS fix set to lat {lat}, lon {lon}" if rc == 0 else f"WARNING: could not set GPS fix: {(err or out)[-200:]}")
+
+
+LOC_ALLOW = re.compile(
+    r"allow location access|while using the app|only this time|"
+    r"permission_allow(?:_|$)|use precise location|"
+    r"^allow$|^turn on$|update (?:my |your )?location",
+    re.I,
+)
+LOC_DENY = re.compile(
+    r"not now|no thanks|don'?t allow|do not allow|^deny$|^cancel$|^skip$|^later$|^close$|^no$",
+    re.I,
+)
+
+
+def _node_fields(n):
+    return [((n.get(k) or "").strip()) for k in ("text", "content-desc", "resource-id")]
+
+
+def _node_label(n):
+    return " ".join(f for f in _node_fields(n) if f)
+
+
+def find_location_allow(nodes):
+    hits = []
+    for n in nodes:
+        fields = _node_fields(n)
+        if any(LOC_DENY.search(f) for f in fields):
+            continue
+        if any(LOC_ALLOW.search(f) for f in fields):
+            hits.append(n)
+    return best(hits)
+
+
+def is_location_deny(n):
+    return any(LOC_DENY.search(f) for f in _node_fields(n))
+
+
 def launch():
     adb("shell", "monkey", "-p", PKG, "-c", "android.intent.category.LAUNCHER", "1")
 
@@ -489,6 +543,7 @@ def finish_login(ok, tag, detail="", shot_name="logged_in"):
 def login(shot_name="logged_in", stop_if_signed_out=False):
     if not USER or not PASS:
         return finish_login(False, "credentials missing", shot_name=shot_name)
+    set_geo()
     adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
     adb("shell", "input", "keyevent", "82")
     launch(); time.sleep(6)
@@ -537,9 +592,15 @@ def login(shot_name="logged_in", stop_if_signed_out=False):
             continue
 
         if PKG not in {n.get("package") for n in nodes}:
-            btn = best(find(nodes, r"permission_allow_button|^Allow$|^While using the app$|^Wait$|aerr_wait"))
-            if btn is not None:
+            btn = best(find(nodes, r"permission_allow|While using the app|Only this time|^Allow$|^Allow location access$|^Wait$|aerr_wait"))
+            if btn is not None and not is_location_deny(btn):
+                log("granting permission:", _node_label(btn)[:80])
                 tap(btn); time.sleep(2); continue
+            if any("permissioncontroller" in (n.get("package") or "") for n in nodes):
+                log("location permission dialog is up; not relaunching Bluesky")
+                list_buttons(root_)
+                time.sleep(2)
+                continue
             relaunches += 1
             if relaunches > 6:
                 return finish_login(False, "app crashed", "Bluesky keeps leaving the foreground", shot_name)
@@ -581,22 +642,42 @@ def login(shot_name="logged_in", stop_if_signed_out=False):
             adb("shell", "input", "keyevent", "66")
             continue
 
-        if find(nodes, r"Age Assurance|verify your age", FT):
+        on_age_wall = bool(find(nodes, r"Age Assurance|verify your age", FT))
+        allow = find_location_allow(nodes)
+        if allow is not None and (on_age_wall or aa_tries or find(nodes, r"location|approximate", FT)):
             aa_tries += 1
             last_progress = time.time()
             shot(f"age_assurance_{aa_tries}")
-            if aa_tries > 6:
+            if aa_tries > 8:
+                list_buttons(root_)
                 return finish_login(False, "age assurance", "Bluesky age-verification wall could not be passed", shot_name)
+            set_geo()
+            log("Age Assurance: accepting location prompt:", _node_label(allow)[:90])
+            tap(allow)
+            time.sleep(3)
+            continue
+
+        if on_age_wall:
+            aa_tries += 1
+            last_progress = time.time()
+            shot(f"age_assurance_{aa_tries}")
+            if aa_tries > 8:
+                list_buttons(root_)
+                return finish_login(False, "age assurance", "Bluesky age-verification wall could not be passed", shot_name)
+            set_geo()
             gps = best(find(nodes, r"update your approximate location", FT))
             share = best(find(nodes, r"Share age range", FT))
-            if aa_tries <= 3 and gps is not None:
+            if aa_tries <= 5 and gps is not None:
                 x1, y1, x2, y2 = map(int, re.findall(r"\d+", gps.get("bounds") or "0 0 0 0"))
                 log("Age Assurance wall: tapping the 'update location via GPS' link")
                 tap_xy(x1 + (x2 - x1) * 0.2, y2 - max(20, (y2 - y1) // 8))
-            elif share is not None:
+            elif share is not None and aa_tries > 5:
                 log("Age Assurance wall: tapping 'Share age range'")
                 tap(share)
-            time.sleep(8)
+            else:
+                list_buttons(root_)
+                log("Age Assurance wall still up; waiting instead of dismissing it")
+            time.sleep(4)
             continue
 
         fields = [n for n in nodes if is_edit(n)]
@@ -649,7 +730,12 @@ def login(shot_name="logged_in", stop_if_signed_out=False):
             welcome_taps += 1
             tap(sign); log("tapped Sign in"); time.sleep(3)
             continue
-        btn = best(find(nodes, DISMISS, FT))
+        dismiss_nodes = find(nodes, DISMISS, FT)
+        loc_screen = on_age_wall or bool(find(nodes, r"Age Assurance|verify your age|approximate location|Allow location|location access|precise location", FT))
+        if loc_screen:
+            # "Not now" / "Close" on the location dialog cancels the GPS update that clears the wall.
+            dismiss_nodes = [n for n in dismiss_nodes if not is_location_deny(n)]
+        btn = best(dismiss_nodes)
         if btn is not None and dismissed < 12:
             dismissed += 1
             tap(btn); log("dismissed a dialog"); time.sleep(2)
@@ -1046,6 +1132,7 @@ def post_all():
 # ============================================================ entry points
 def cmd_login():
     install_app()
+    set_geo()
     if not login("logged_in"):
         return 1
     adb("shell", "am", "force-stop", PKG)
@@ -1063,7 +1150,9 @@ def cmd_restore():
         raise RuntimeError("emulator not ready")
     clean_slot()
     install_app()
+    set_geo()
     session_restore()
+    set_geo()
     # Prefer the archived session. A fresh emulator does not carry the source
     # device's Android Keystore, so app-private data alone may open signed out.
     # Recover with Credentials when necessary, but do not treat that fresh login
