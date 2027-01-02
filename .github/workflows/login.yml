@@ -3,25 +3,6 @@ name: Bluesky - Login accounts from Google Sheet + backup session to Mega
 on:
   workflow_dispatch:
     inputs:
-      device:
-        description: "Device label (a device already assigned in the Credentials sheet row takes priority)"
-        type: choice
-        default: "random"
-        options:
-          - "random"
-          - "Infinix Smart 8 Plus"
-          - "Infinix Hot 40 Pro"
-          - "Infinix Note 30"
-          - "Samsung Galaxy S24 Ultra"
-          - "Samsung Galaxy S23"
-          - "Samsung Galaxy A54 5G"
-          - "Samsung Galaxy A15"
-          - "Samsung Galaxy M34 5G"
-          - "vivo V29"
-          - "vivo V27"
-          - "vivo Y36"
-          - "vivo Y27"
-          - "vivo X90 Pro"
       api_level:
         description: "Android API level (Bluesky needs 32 or newer)"
         type: choice
@@ -34,6 +15,9 @@ on:
         description: "Also retry rows marked wrong password / suspended / 2FA"
         type: boolean
         default: false
+      build_number:
+        description: "Optional: override the Build number (empty = use the build from the Devices tab)"
+        default: ""
 
 # Share the profile-setup lock with the profile-only workflow so both workflows
 # cannot claim or edit the same account/profile data at the same time.
@@ -45,6 +29,8 @@ permissions:
   contents: read
 
 env:
+  GEO_LAT: "43.6532"    # fake GPS used to pass Bluesky's Age Assurance wall (Toronto)
+  GEO_LON: "-79.3832"
   RCLONE_REMOTE: mega   # name of the [remote] inside the RCLONE_CONF secret
   # Mega paths (if the APK zip is not at this exact path, ops.py searches the whole drive for the file name)
   MEGA_APK_ZIP: blueskyapk/bluesky-backup.zip
@@ -61,8 +47,6 @@ jobs:
       rows: ${{ steps.p.outputs.rows }}
     steps:
       - uses: actions/checkout@v4
-      - name: Validate Python workflow helpers
-        run: python3 -m py_compile ops.py phone.py
       - name: List sheet rows that still need a login
         id: p
         env:
@@ -80,22 +64,21 @@ jobs:
     timeout-minutes: 100
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 20
       matrix:
         row: ${{ fromJSON(needs.prepare.outputs.rows) }}
     env:
       ROW: ${{ matrix.row }}
-      INPUT_DEVICE: ${{ inputs.device }}
-      ANDROID_AVD_PROFILE: pixel_6
+      BUILD_OVERRIDE: ${{ inputs.build_number }}
       RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Load account row + preserve emulator inventory label
+      - name: Load account row + pick a random device from the Devices tab
         id: row
         run: |
           pip install -q gspread google-auth
-          python3 ops.py row "$ROW" --device "$INPUT_DEVICE"
+          python3 ops.py row "$ROW"
 
       - name: Enable KVM
         run: |
@@ -120,7 +103,7 @@ jobs:
             ${{ env.ANDROID_HOME }}/system-images/android-${{ inputs.api_level }}/google_apis/x86_64
           key: android-sdk-emulator-${{ runner.os }}-${{ inputs.api_level }}-google-apis-x86_64-v1
 
-      - name: Emulator - install Bluesky, log in, save session
+      - name: Emulator - install Bluesky, spoof device, log in, save session
         id: emu
         continue-on-error: true
         uses: reactivecircus/android-emulator-runner@v2
@@ -133,7 +116,8 @@ jobs:
           ram-size: 2048M
           disk-size: 8G
           emulator-boot-timeout: 600
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot-save -wipe-data
+          pre-emulator-launch-script: python3 ops.py patch-avd
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot-save -wipe-data -writable-system
           disable-animations: true
           script: python3 phone.py login
 
@@ -171,7 +155,7 @@ jobs:
           pattern: result-*
           path: results
           merge-multiple: true
-      - name: Write account results to Credentials and actual emulator details to Devices
+      - name: Write results to the Credentials tab (status + device + profile_status)
         run: |
           pip install -q gspread google-auth
           python3 ops.py apply results
