@@ -61,7 +61,7 @@ jobs:
   restore:
     needs: prepare
     if: needs.prepare.outputs.groups != '[]' && needs.prepare.outputs.groups != ''
-    name: Restore + post group ${{ matrix.group }}
+    name: Restore + post rows ${{ join(matrix.group, ', ') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
