@@ -511,12 +511,17 @@ def cmd_groups(a):
     gh_output("groups", json.dumps(groups))
 
 
-def _emulator_label(row, restore=False):
-    """Keep a sheet label for reporting/legacy archive names; never alter device identity."""
+def _emulator_label(row, restore=False, requested="random"):
+    """Resolve the inventory label; an existing Credentials.device value always wins."""
     label = (row.get("device") or "").strip()
-    if not label and restore:
+    if label:
+        return label
+    requested = (requested or "random").strip()
+    if requested and requested.lower() != "random":
+        return requested
+    if restore:
         die("Credentials.device is blank; cannot determine the legacy Mega session archive filename")
-    return label or DEFAULT_EMULATOR_LABEL
+    return DEFAULT_EMULATOR_LABEL
 
 
 def cmd_row(a):
@@ -526,7 +531,7 @@ def cmd_row(a):
         die(f"sheet row {a.row} has no username")
     if r["password"]:
         print("::add-mask::" + r["password"])
-    label = _emulator_label(r, a.restore)
+    label = _emulator_label(r, a.restore, getattr(a, "device", "random"))
     env_set("BSKY_ROW", a.row)
     env_set("BSKY_USER", r["username"])
     env_set("BSKY_LINK", pick(r, "bio_link", "profile_link", "website", "link", "url"))
@@ -2059,7 +2064,7 @@ def main():
     x.add_argument("--group-size", type=int, default=3)
     x.add_argument("--include-blocked", action="store_true")
     x = s.add_parser("row"); x.set_defaults(f=cmd_row)
-    x.add_argument("row", type=int); x.add_argument("--restore", action="store_true")
+    x.add_argument("row", type=int); x.add_argument("--restore", action="store_true"); x.add_argument("--device", default="random")
     x = s.add_parser("row-env"); x.set_defaults(f=cmd_row_env)
     x.add_argument("row", type=int); x.add_argument("--restore", action="store_true"); x.add_argument("--out", required=True)
     x = s.add_parser("fetch"); x.set_defaults(f=cmd_fetch); x.add_argument("--session", action="store_true"); x.add_argument("--session-only", action="store_true")
