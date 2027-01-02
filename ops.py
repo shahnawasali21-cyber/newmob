@@ -5,10 +5,11 @@ phone.py (emulator side, adb) imports this file. Nothing here needs adb.
 Commands (all run from the repo root):
   pending --mode pending|loggedin [--limit N] [--include-blocked]   -> JSON list of sheet row numbers
   groups  --mode pending|loggedin [--limit N] [--group-size N] [--include-blocked] -> JSON list of groups
-  row ROW [--restore]    load one account row and export its stable emulator label
+  row ROW [--restore]                 load one account row + pick a device from the Devices tab
   row-env ROW --out FILE [--restore]  same as row, writes a bash-sourceable env file
   fetch [--session]                      download the Bluesky APK zip (and this account's session) from Mega
   plan                                   print Settings + open image/video counts of the PostPlan tab
+  patch-avd                              apply the chosen device name/screen to the AVD config
   finish login|restore                   profile + session upload (login) and write results/result-<row>.json
   apply [DIR]                            write the results/*.json files back to the Credentials tab
 
@@ -25,8 +26,13 @@ SESSION = "session/bluesky-session.tar.zst"
 SHOTS = "screenshots"
 RCLONE_CONF = os.path.expanduser("~/.config/rclone/rclone.conf")
 
-# Stock emulator only. The sheet label is retained for reporting and legacy archive names.
-DEFAULT_EMULATOR_LABEL = "Android Emulator (Pixel 6)"
+# Spoof profiles are not hardcoded. Login/restore read them from the Google
+# Sheet tab "Devices" and pick at random when Credentials.device is empty.
+# Columns: name, market, model, brand, manufacturer, build, product, code, width, height, dpi
+# Optional: enabled (no/false/0/off skips that row). market defaults to name.
+DEVICES_TAB = "Devices"
+DEVICE_VARS = ["DEVICE_MARKET", "DEVICE_MODEL", "DEVICE_BRAND", "DEVICE_MANUF", "DEVICE_BUILD",
+               "DEVICE_PNAME", "DEVICE_CODE", "SCREEN_W", "SCREEN_H", "SCREEN_DPI"]
 
 
 def log(*a):
@@ -354,6 +360,150 @@ def backup_name():
     return f"{os.environ.get('CHOICE', '')} - {safe}.session.tar.zst"
 
 
+def _device_field(row, *names):
+    return next((row[n].strip() for n in names if (row.get(n) or "").strip()), "")
+
+
+def devices_from_rows(vals):
+    """Parse a Devices-tab get_all_values() result.
+
+    Returns (profiles, enabled_names). profiles is {name: profile list} for every
+    complete row, including disabled ones, so an account that already uses that
+    name can still restore its Mega backup. enabled_names is the random-pick pool.
+    Profile order matches DEVICE_VARS:
+    market, model, brand, manufacturer, build, product, code, width, height, dpi.
+    """
+    if not vals:
+        return {}, []
+    hdr = [canon(h) for h in vals[0]]
+    devices, enabled = {}, []
+    for n, r in enumerate(vals[1:], 2):
+        d = {}
+        for h, v in zip(hdr, r):
+            if h and h not in d:
+                d[h] = (v or "").strip()
+        name = _device_field(d, "name", "device_name", "market_name") or (d.get("device") or "").strip()
+        if not name:
+            continue
+        disabled = norm_status(_device_field(d, "enabled", "active", "use")) in (
+            "no", "false", "0", "n", "disabled", "off", "skip", "inactive")
+        market = _device_field(d, "market", "market_name", "device_market") or name
+        model = _device_field(d, "model", "device_model")
+        brand = _device_field(d, "brand", "device_brand")
+        manuf = _device_field(d, "manufacturer", "manuf", "device_manuf")
+        build = _device_field(d, "build", "build_id", "device_build")
+        pname = _device_field(d, "product", "product_name", "pname", "device_pname")
+        code = _device_field(d, "code", "device_code")
+        width = _device_field(d, "width", "screen_w", "screen_width")
+        height = _device_field(d, "height", "screen_h", "screen_height")
+        dpi = _device_field(d, "dpi", "screen_dpi", "density")
+        fields = {
+            "model": model, "brand": brand, "manufacturer": manuf, "build": build,
+            "product": pname, "code": code, "width": width, "height": height, "dpi": dpi,
+        }
+        missing = [k for k, v in fields.items() if not v]
+        if missing:
+            log(f"Devices row {n} '{name}' skipped, missing {missing}")
+            continue
+        try:
+            width_i, height_i, dpi_i = int(float(width)), int(float(height)), int(float(dpi))
+        except ValueError:
+            log(f"Devices row {n} '{name}' skipped, width/height/dpi must be numbers")
+            continue
+        if width_i <= 0 or height_i <= 0 or dpi_i <= 0:
+            log(f"Devices row {n} '{name}' skipped, width/height/dpi must be positive")
+            continue
+        if name in devices:
+            log(f"Devices tab duplicate name '{name}' on row {n}; keeping the first row")
+            continue
+        devices[name] = [market, model, brand, manuf, build, pname, code, str(width_i), str(height_i), str(dpi_i)]
+        if disabled:
+            log(f"Devices row {n}: '{name}' is disabled for new random picks; existing accounts can still use it")
+        else:
+            enabled.append(name)
+    return devices, enabled
+
+
+def sheet_devices():
+    """Load spoof profiles from the Devices tab. The sheet is the only source."""
+    import gspread
+    try:
+        ws = retry(book().worksheet, DEVICES_TAB)
+    except gspread.exceptions.WorksheetNotFound:
+        die(
+            "Google Sheet has no tab named 'Devices'. Add one with columns: "
+            "name, market, model, brand, manufacturer, build, product, code, width, height, dpi"
+        )
+    devices, enabled = devices_from_rows(retry(ws.get_all_values))
+    if not devices:
+        die(
+            "Devices tab has no usable rows. Required columns: "
+            "name, model, brand, manufacturer, build, product, code, width, height, dpi "
+            "(market is optional and defaults to name)."
+        )
+    log(f"Devices tab: {len(devices)} profile(s), {len(enabled)} enabled for random login — {', '.join(devices)}")
+    return devices, enabled
+
+
+def _match_device(devices, saved):
+    saved = (saved or "").strip()
+    if saved in devices:
+        return saved
+    folded = {k.casefold(): k for k in devices}
+    return folded.get(saved.casefold())
+
+
+def choose_device(saved, restore=False, allow_random=True):
+    """Pick a spoof profile.
+
+    A Credentials.device value that matches the Devices tab is kept (including
+    its original spelling) so Mega backup filenames stay stable.
+    Login may choose a random Devices-tab row when the saved name is empty or
+    unknown. Restore never substitutes a different name. Profile updates never
+    replace a name that is already stored.
+    """
+    devices = sheet_devices()
+    saved = (saved or "").strip()
+    profiles, enabled = devices
+    key = _match_device(profiles, saved)
+    if key:
+        label = saved if saved and key.casefold() == saved.casefold() else key
+        if label != key:
+            log(f"device '{saved}' matched Devices tab row '{key}'; backup name stays '{label}'")
+        return label, list(profiles[key])
+    if restore:
+        die(
+            f"device '{saved or '(empty)'}' is not on the Devices tab. "
+            "Restore needs the same name saved on Credentials so the Mega session backup can be found."
+        )
+    if saved and not allow_random:
+        log(f"WARNING: device '{saved}' is not on the Devices tab; leaving the saved name unchanged")
+        return saved, [""] * len(DEVICE_VARS)
+    if not enabled:
+        die("Devices tab has no enabled row to pick at random. Set enabled=yes on at least one device.")
+    if saved:
+        log(f"WARNING: device '{saved}' is not on the Devices tab, choosing another at random")
+    name = random.choice(enabled)
+    log(f"random device from Devices tab: {name}")
+    return name, list(profiles[name])
+
+
+def account_device(a, allow_random):
+    _, _, rows = accounts()
+    r = next((x for x in rows if x["_row"] == a.row), None)
+    if not r:
+        die(f"sheet row {a.row} has no username")
+    dev, profile = choose_device(
+        r.get("device", ""),
+        restore=bool(getattr(a, "restore", False)),
+        allow_random=allow_random,
+    )
+    override = os.environ.get("BUILD_OVERRIDE", "").strip()
+    if override and any(profile):
+        profile[4] = override
+    return r, dev, profile
+
+
 # ============================================================ commands: accounts / device
 def is_blocked(row):
     """Only definitive invalid credentials or disabled/taken-down accounts are skipped."""
@@ -511,59 +661,48 @@ def cmd_groups(a):
     gh_output("groups", json.dumps(groups))
 
 
-def _emulator_label(row, restore=False, requested="random"):
-    """Resolve the inventory label; an existing Credentials.device value always wins."""
-    label = (row.get("device") or "").strip()
-    if label:
-        return label
-    requested = (requested or "random").strip()
-    if requested and requested.lower() != "random":
-        return requested
-    if restore:
-        die("Credentials.device is blank; cannot determine the legacy Mega session archive filename")
-    return DEFAULT_EMULATOR_LABEL
-
-
 def cmd_row(a):
-    _, _, rows = accounts()
-    r = next((x for x in rows if x["_row"] == a.row), None)
-    if not r:
-        die(f"sheet row {a.row} has no username")
+    r, dev, p = account_device(a, allow_random=True)
     if r["password"]:
-        print("::add-mask::" + r["password"])
-    label = _emulator_label(r, a.restore, getattr(a, "device", "random"))
+        print(f"::add-mask::{r['password']}")
     env_set("BSKY_ROW", a.row)
     env_set("BSKY_USER", r["username"])
     env_set("BSKY_LINK", pick(r, "bio_link", "profile_link", "website", "link", "url"))
     env_set("BSKY_HASHTAGS", pick(r, "hashtags", "tags", "tag"))
     env_set("BSKY_PASS", r["password"])
-    env_set("CHOICE", label)
-    log(f"row {a.row}: status='{r['status']}' using standard Android emulator; inventory label='{label}'")
+    env_set("CHOICE", dev)
+    for k, v in zip(DEVICE_VARS, p):
+        env_set(k, v)
+    log(f"row {a.row}: status='{r['status']}' device='{dev}' (build {p[4]})")
 
 
 def cmd_row_env(a):
-    """Like row, but writes a KEY=VALUE file to --out for source inside a loop."""
-    _, _, rows = accounts()
-    r = next((x for x in rows if x["_row"] == a.row), None)
-    if not r:
-        die(f"sheet row {a.row} has no username")
-    label = _emulator_label(r, a.restore)
+    """Like `row`, but writes a KEY=VALUE file to --out for `source` inside a loop.
+
+    Used by restore (must keep the saved device) and by profile update (must not
+    replace a device name already stored on Credentials).
+    """
+    r, dev, p = account_device(a, allow_random=False)
     vals = {
         "BSKY_ROW": a.row,
         "BSKY_USER": r["username"],
         "BSKY_PASS": r["password"],
         "BSKY_LINK": pick(r, "bio_link", "profile_link", "website", "link", "url"),
         "BSKY_HASHTAGS": pick(r, "hashtags", "tags", "tag"),
+        # Compute this in the row-env process so phone.py receives it in the
+        # same shell step (GITHUB_ENV only affects later workflow steps).
         "MEGA_BACKUP_REMOTE": os.environ.get("MEGA_BACKUP_REMOTE", "mega1"),
-        "BACKUP_NAME": f"{label} - {re.sub(r'[^A-Za-z0-9._@-]', '_', r['username'])}.session.tar.zst",
-        "CHOICE": label,
+        "BACKUP_NAME": f"{dev} - {re.sub(r'[^A-Za-z0-9._@-]', '_', r['username'])}.session.tar.zst",
+        "CHOICE": dev,
+        **dict(zip(DEVICE_VARS, p)),
     }
     lines = []
     for k, v in vals.items():
         q = str(v).replace("'", "'\"'\"'")
         lines.append(f"export {k}='{q}'")
     write_text(a.out, "\n".join(lines) + "\n")
-    log(f"row {a.row}: wrote env to {a.out} (standard emulator; inventory label={label})")
+    log(f"row {a.row}: wrote env to {a.out} (device={dev}, build {p[4]})")
+
 
 # ============================================================ commands: Mega fetch
 def cmd_fetch(a):
@@ -1964,64 +2103,12 @@ def cmd_finish(a):
     write_result(final, profile_mark)
 
 
-def _sync_devices_inventory(device_files):
-    """Upsert actual emulator properties into the Devices worksheet; never configure/spoof a device."""
-    import gspread
-    headers = ["device_key", "device_name", "environment_type", "avd_profile", "brand", "manufacturer",
-               "model", "build_id", "build_fingerprint", "product", "device_code", "android_version",
-               "android_sdk", "screen_width", "screen_height", "density_dpi", "status", "last_seen_utc", "source"]
-    spreadsheet = book()
-    try:
-        ws = retry(spreadsheet.worksheet, "Devices")
-    except gspread.WorksheetNotFound:
-        ws = retry(spreadsheet.add_worksheet, title="Devices", rows=100, cols=len(headers))
-    values = retry(ws.get_all_values)
-    current = values[0] if values else []
-    canonical = [canon(x) for x in current]
-    changed = False
-    for name in headers:
-        if name not in canonical:
-            current.append(name)
-            canonical.append(name)
-            changed = True
-    if not values:
-        changed = True
-    if changed:
-        last = gspread.utils.rowcol_to_a1(1, len(current))
-        retry(ws.batch_update, [{"range": f"A1:{last}", "values": [current]}], value_input_option="RAW")
-        values = [current]
-    key_col = canonical.index("device_key")
-    for path in device_files:
-        with open(path, encoding="utf-8") as f:
-            info = json.load(f)
-        if not info.get("device_key"):
-            log(f"skip {path}: missing device_key")
-            continue
-        found_row = next((i + 2 for i, row in enumerate(values[1:])
-                          if len(row) > key_col and row[key_col] == info["device_key"]), None)
-        previous_values = values[found_row - 1] if found_row else []
-        row_values = [str(info[name]) if name in info else (previous_values[i] if i < len(previous_values) else "")
-                      for i, name in enumerate(canonical)]
-        if found_row:
-            first = gspread.utils.rowcol_to_a1(found_row, 1)
-            last = gspread.utils.rowcol_to_a1(found_row, len(canonical))
-            retry(ws.batch_update, [{"range": f"{first}:{last}", "values": [row_values]}], value_input_option="RAW")
-            values[found_row - 1] = row_values
-        else:
-            retry(ws.append_row, row_values, value_input_option="RAW")
-            values.append(row_values)
-        log(f"Devices inventory updated from actual emulator runtime: {info.get('model') or info.get('device_name')} / API {info.get('android_sdk')}")
-
-
 def cmd_apply(a):
     import gspread
     os.makedirs(a.dir, exist_ok=True)
     files = sorted(glob.glob(os.path.join(a.dir, "**", "result-*.json"), recursive=True))
-    device_files = sorted(glob.glob(os.path.join(a.dir, "**", "device-info-*.json"), recursive=True))
-    if device_files:
-        _sync_devices_inventory(device_files)
     if not files:
-        return log("no account result files - Devices inventory sync complete" if device_files else "no result files - nothing to write")
+        return log("no result files - nothing to write")
     ws, hdr, rows = accounts()
     if "profile_status" not in hdr:
         ws.update_cell(1, len(hdr) + 1, "profile_status")
@@ -2030,12 +2117,11 @@ def cmd_apply(a):
             account.setdefault("profile_status", "")
         log("added profile_status tracking column to Credentials")
     by_row, cells = {r["_row"]: r for r in rows}, []
-    for path in files:
-        with open(path, encoding="utf-8") as f:
-            res = json.load(f)
+    for p in files:
+        res = json.load(open(p, encoding="utf-8"))
         r = by_row.get(res["row"])
         if not r or r["username"] != res["username"]:
-            log(f"skip {path}: row {res['row']} no longer matches the sheet")
+            log(f"skip {p}: row {res['row']} no longer matches the sheet")
             continue
         for k in ("status", "device", "profile_status"):
             v = (res.get(k) or "").strip()
@@ -2048,6 +2134,18 @@ def cmd_apply(a):
     if cells:
         retry(ws.batch_update, cells)
     log(f"{len(cells)} cell(s) written to the Credentials tab")
+
+
+def cmd_patch_avd(_):
+    cfg = os.path.expanduser("~/.android/avd/test.avd/config.ini")
+    if not os.path.exists(cfg):
+        return log(f"AVD config not found: {cfg}")
+    e = os.environ
+    want = {"hw.device.manufacturer": e["DEVICE_MANUF"], "hw.device.name": e["DEVICE_MARKET"],
+            "hw.lcd.width": e["SCREEN_W"], "hw.lcd.height": e["SCREEN_H"], "hw.lcd.density": e["SCREEN_DPI"]}
+    lines = [l for l in read_text(cfg).splitlines() if l.split("=", 1)[0] not in want]
+    write_text(cfg, "\n".join(lines + [f"{k}={v}" for k, v in want.items()]) + "\n")
+    log("patched AVD config: " + ", ".join(f"{k}={v}" for k, v in want.items()))
 
 
 def main():
@@ -2064,11 +2162,13 @@ def main():
     x.add_argument("--group-size", type=int, default=3)
     x.add_argument("--include-blocked", action="store_true")
     x = s.add_parser("row"); x.set_defaults(f=cmd_row)
-    x.add_argument("row", type=int); x.add_argument("--restore", action="store_true"); x.add_argument("--device", default="random")
+    x.add_argument("row", type=int); x.add_argument("--restore", action="store_true")
     x = s.add_parser("row-env"); x.set_defaults(f=cmd_row_env)
-    x.add_argument("row", type=int); x.add_argument("--restore", action="store_true"); x.add_argument("--out", required=True)
+    x.add_argument("row", type=int)
+    x.add_argument("--restore", action="store_true"); x.add_argument("--out", required=True)
     x = s.add_parser("fetch"); x.set_defaults(f=cmd_fetch); x.add_argument("--session", action="store_true"); x.add_argument("--session-only", action="store_true")
     s.add_parser("plan").set_defaults(f=cmd_plan)
+    s.add_parser("patch-avd").set_defaults(f=cmd_patch_avd)
     x = s.add_parser("finish"); x.set_defaults(f=cmd_finish); x.add_argument("mode", choices=["login", "restore", "profile"])
     x = s.add_parser("apply"); x.set_defaults(f=cmd_apply); x.add_argument("dir", nargs="?", default="results")
     a = p.parse_args()
