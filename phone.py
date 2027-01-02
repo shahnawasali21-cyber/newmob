@@ -582,22 +582,17 @@ def login(shot_name="logged_in", stop_if_signed_out=False):
             continue
 
         if find(nodes, r"Age Assurance|verify your age", FT):
-            aa_tries += 1
-            last_progress = time.time()
-            shot(f"age_assurance_{aa_tries}")
-            if aa_tries > 6:
-                return finish_login(False, "age assurance", "Bluesky age-verification wall could not be passed", shot_name)
-            gps = best(find(nodes, r"update your approximate location", FT))
-            share = best(find(nodes, r"Share age range", FT))
-            if aa_tries <= 3 and gps is not None:
-                x1, y1, x2, y2 = map(int, re.findall(r"\d+", gps.get("bounds") or "0 0 0 0"))
-                log("Age Assurance wall: tapping the 'update location via GPS' link")
-                tap_xy(x1 + (x2 - x1) * 0.2, y2 - max(20, (y2 - y1) // 8))
-            elif share is not None:
-                log("Age Assurance wall: tapping 'Share age range'")
-                tap(share)
-            time.sleep(8)
-            continue
+            # Age checks must be completed by the account holder through
+            # Bluesky's official flow. Do not spoof location or automate consent.
+            shot("age_assurance_required")
+            list_buttons(nodes)
+            log("Bluesky requires age assurance; stopping for account-holder verification")
+            return finish_login(
+                False,
+                "requires age verification",
+                "Bluesky requires age verification. Complete the official in-app process manually, then rerun this account.",
+                shot_name,
+            )
 
         fields = [n for n in nodes if is_edit(n)]
         if stop_if_signed_out and (fields or find(nodes, r"^Sign in$|^Log in$|^Welcome to Bluesky$|^Welcome$", FT)):
